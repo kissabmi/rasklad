@@ -266,11 +266,7 @@ fn has_hard_code_or_url_markers(
 
     // Internal camelCase protection (`getUserId`, `camelCase`, `iPhone`, `macOS`).
     // Explicitly exempt inverted CapsLock (`hELLO` / `пРИВЕТ`: lower followed by ALL upper).
-    if is_internal_camel_case(source) {
-        return true;
-    }
-
-    false
+    is_internal_camel_case(source)
 }
 
 fn is_internal_camel_case(s: &str) -> bool {
@@ -293,14 +289,10 @@ fn is_internal_camel_case(s: &str) -> bool {
         }
     }
     // Also catch `getID` (at least 2 leading lowercase letters followed by uppercase).
-    if chars.len() >= 4
+    chars.len() >= 4
         && chars[0].is_lowercase()
         && chars[1].is_lowercase()
         && chars[2..].iter().any(|c| c.is_uppercase())
-    {
-        return true;
-    }
-    false
 }
 
 /// Find `(lead, end)` slice bounds excluding leading/trailing punctuation that is NOT a letter
