@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -15,15 +18,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
 
       - name: Cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -35,21 +40,34 @@ jobs:
         run: cargo test --workspace --release
 
       - name: Build release binary
-        run: cargo build --release -p rasklad
+        run: cargo build --release --locked -p rasklad
 
       - name: Smoke check CLI & dynamic dependencies
         run: |
           ./target/release/rasklad --version
           ./target/release/rasklad doctor --test ghbdtn
           ./target/release/rasklad doctor --test "руддщ"
+          ./target/release/rasklad doctor --test "ltkf&"
           ldd ./target/release/rasklad
+          if ldd ./target/release/rasklad | grep -iE 'gtk|qt|adwaita|hunspell'; then
+            echo "Forbidden GUI C dependency linked!" >&2
+            exit 1
+          fi
           ls -lh ./target/release/rasklad
 
-      - name: Upload Linux binary
-        uses: actions/upload-artifact@v4
+      - name: Package CI tarball with licenses and 0755 permissions
+        run: |
+          mkdir -p ci-dist/stage
+          install -m 755 target/release/rasklad ci-dist/stage/rasklad
+          install -m 644 LICENSE THIRD_PARTY_LICENSES.md ci-dist/stage/
+          install -m 644 data/LICENSE-DATA ci-dist/stage/LICENSE-DATA
+          tar -czf ci-dist/rasklad-linux-x86_64-ci.tar.gz -C ci-dist/stage .
+
+      - name: Upload Linux archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rasklad-linux-x86_64
-          path: target/release/rasklad
+          path: ci-dist/rasklad-linux-x86_64-ci.tar.gz
           if-no-files-found: error
 
   windows:
@@ -57,15 +75,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
 
       - name: Cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -74,20 +94,33 @@ jobs:
         run: cargo test --workspace --release
 
       - name: Build release binary
-        run: cargo build --release -p rasklad
+        run: cargo build --release --locked -p rasklad
 
       - name: Smoke check CLI
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           .\target\release\rasklad.exe --version
           .\target\release\rasklad.exe doctor
           .\target\release\rasklad.exe doctor --test ghbdtn
           .\target\release\rasklad.exe doctor --test "руддщ"
+          .\target\release\rasklad.exe doctor --test "ltkf&"
           Get-Item .\target\release\rasklad.exe | Select-Object Name, Length
 
-      - name: Upload Windows binary
-        uses: actions/upload-artifact@v4
+      - name: Package CI zip with licenses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path ci-dist\stage | Out-Null
+          Copy-Item target\release\rasklad.exe ci-dist\stage\rasklad.exe
+          Copy-Item LICENSE, THIRD_PARTY_LICENSES.md ci-dist\stage\
+          Copy-Item data\LICENSE-DATA ci-dist\stage\LICENSE-DATA
+          Compress-Archive -Path ci-dist\stage\* -DestinationPath ci-dist\rasklad-windows-x86_64-ci.zip
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rasklad-windows-x86_64
-          path: target/release/rasklad.exe
+          path: ci-dist/rasklad-windows-x86_64-ci.zip
           if-no-files-found: error

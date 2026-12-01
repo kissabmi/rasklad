@@ -1,0 +1,30 @@
+# WinGet singleton manifest template — rendered with exact version and MSI SHA-256 during release.yml
+PackageIdentifier: kissabmi.rasklad
+PackageVersion: __VERSION__
+PackageLocale: en-US
+Publisher: kissabmi
+PublisherUrl: https://github.com/kissabmi/rasklad
+PackageName: rasklad
+PackageUrl: https://github.com/kissabmi/rasklad
+License: MIT (source code); CC-BY-SA-4.0 (embedded frequency data)
+LicenseUrl: https://github.com/kissabmi/rasklad/blob/main/THIRD_PARTY_LICENSES.md
+ShortDescription: Lightweight cross-platform automatic RU <-> EN keyboard layout switcher
+Description: >-
+  Automatically detects and fixes text typed in the wrong keyboard layout
+  (US QWERTY <-> Russian JCUKEN) with precision-first heuristics, instant
+  single-step Undo, password-field protection, and zero heavy GUI dependencies.
+Tags:
+  - keyboard
+  - layout
+  - russian
+  - english
+  - switcher
+  - rust
+Installers:
+  - Architecture: x64
+    Scope: user
+    InstallerType: wix
+    InstallerUrl: https://github.com/kissabmi/rasklad/releases/download/v__VERSION__/rasklad-__VERSION__-x86_64.msi
+    InstallerSha256: __MSI_SHA256__
+ManifestType: singleton
+ManifestVersion: 1.6.0

@@ -1,0 +1,14 @@
+[Unit]
+Description=rasklad automatic RU <-> EN keyboard layout switcher agent
+Documentation=https://github.com/kissabmi/rasklad
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/rasklad agent
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical-session.target

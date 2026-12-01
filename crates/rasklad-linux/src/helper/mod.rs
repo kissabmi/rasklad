@@ -839,7 +839,44 @@ impl HelperState {
         self.send_event(&HelperEvent::SynDroppedResync);
     }
 
+    fn is_phys_pressed_with_hold_queue(&self, target_code: u16) -> bool {
+        let mut pressed = self.is_phys_pressed(target_code);
+        if let Some(ref hold) = self.active_hold {
+            for q in &hold.queued {
+                if q.code == target_code {
+                    match q.value {
+                        1 => pressed = true,
+                        0 => pressed = false,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        pressed
+    }
+
+    fn trigger_panic_release(&mut self) {
+        tracing::warn!("hardware emergency chord pressed -> releasing all keyboard grabs");
+        self.panic_bypass = true;
+        self.active_hold = None;
+        self.release_all_virtual_keys();
+        self.release_all_devices();
+        self.send_event(&HelperEvent::PanicReleased);
+    }
+
     fn handle_physical_key(&mut self, kb_id: u64, code: u16, value: i32) {
+        // Hardware emergency chord: LCtrl + LAlt + LShift + Esc releases ALL grabs immediately,
+        // even if a hold transaction is currently in flight!
+        if value == 1
+            && code == KEY_ESC
+            && self.is_phys_pressed_with_hold_queue(KEY_LEFTCTRL)
+            && self.is_phys_pressed_with_hold_queue(KEY_LEFTALT)
+            && self.is_phys_pressed_with_hold_queue(KEY_LEFTSHIFT)
+        {
+            self.trigger_panic_release();
+            return;
+        }
+
         // If a hold transaction is already in flight, queue events WITHOUT mutating physical state
         // prematurely so `replay_queued_events` processes them in exact chronological order!
         let saturated_emit = if let Some(ref mut hold) = self.active_hold {
@@ -867,22 +904,6 @@ impl HelperState {
                 }
                 _ => {}
             }
-        }
-
-        // Hardware emergency chord: LCtrl + LAlt + LShift + Esc releases ALL grabs immediately!
-        if value == 1
-            && code == KEY_ESC
-            && self.is_phys_pressed(KEY_LEFTCTRL)
-            && self.is_phys_pressed(KEY_LEFTALT)
-            && self.is_phys_pressed(KEY_LEFTSHIFT)
-        {
-            tracing::warn!("hardware emergency chord pressed -> releasing all keyboard grabs");
-            self.panic_bypass = true;
-            self.active_hold = None;
-            self.release_all_virtual_keys();
-            self.release_all_devices();
-            self.send_event(&HelperEvent::PanicReleased);
-            return;
         }
 
         let (shift, ctrl, alt, meta) = self.current_mods();

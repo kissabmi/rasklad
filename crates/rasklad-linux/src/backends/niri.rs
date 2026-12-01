@@ -19,6 +19,7 @@ pub struct NiriBackend {
     en_idx: Option<usize>,
     ru_idx: Option<usize>,
     last_layout: Option<Layout>,
+    last_window: Option<WindowInfo>,
 }
 
 impl NiriBackend {
@@ -32,8 +33,10 @@ impl NiriBackend {
             en_idx: None,
             ru_idx: None,
             last_layout: None,
+            last_window: None,
         };
         let _ = backend.current_layout();
+        backend.last_window = backend.active_window();
         Ok(backend)
     }
 
@@ -136,12 +139,20 @@ impl DesktopBackend for NiriBackend {
     }
 
     fn poll_events(&mut self) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
         let prev = self.last_layout;
         if let Some(curr) = self.read_layouts() {
             if prev != Some(curr) {
-                return vec![BackendEvent::LayoutChanged(curr)];
+                events.push(BackendEvent::LayoutChanged(curr));
             }
         }
-        Vec::new()
+        let next_win = self.active_window();
+        if next_win != self.last_window {
+            if let Some(ref w) = next_win {
+                events.push(BackendEvent::FocusChanged(w.clone()));
+            }
+            self.last_window = next_win;
+        }
+        events
     }
 }

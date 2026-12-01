@@ -28,6 +28,7 @@ pub struct SwayBackend {
     en_idx: Option<usize>,
     ru_idx: Option<usize>,
     last_layout: Option<Layout>,
+    last_window: Option<WindowInfo>,
 }
 
 impl SwayBackend {
@@ -41,8 +42,10 @@ impl SwayBackend {
             en_idx: None,
             ru_idx: None,
             last_layout: None,
+            last_window: None,
         };
         let _ = backend.current_layout();
+        backend.last_window = backend.active_window();
         Ok(backend)
     }
 
@@ -142,45 +145,58 @@ impl DesktopBackend for SwayBackend {
     fn active_window(&mut self) -> Option<WindowInfo> {
         let raw = self.rpc(MSG_GET_TREE, &[]).ok()?;
         let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        find_focused_sway_app(&val).map(|app| WindowInfo {
-            app_id: Some(app),
-            window_id: None,
+        find_focused_sway_node(&val).map(|(app, window_id)| WindowInfo {
+            app_id: app,
+            window_id,
             is_password_hint: None,
         })
     }
 
     fn poll_events(&mut self) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
         let prev = self.last_layout;
         if let Some(curr) = self.read_keyboard_state() {
             if prev != Some(curr) {
-                return vec![BackendEvent::LayoutChanged(curr)];
+                events.push(BackendEvent::LayoutChanged(curr));
             }
         }
-        Vec::new()
+        let next_win = self.active_window();
+        if next_win != self.last_window {
+            if let Some(ref w) = next_win {
+                events.push(BackendEvent::FocusChanged(w.clone()));
+            }
+            self.last_window = next_win;
+        }
+        events
     }
 }
 
-fn find_focused_sway_app(node: &serde_json::Value) -> Option<String> {
+fn find_focused_sway_node(node: &serde_json::Value) -> Option<(Option<String>, Option<String>)> {
     if node.get("focused").and_then(|v| v.as_bool()) == Some(true) {
-        if let Some(app) = node.get("app_id").and_then(|v| v.as_str()) {
-            if !app.is_empty() {
-                return Some(app.to_string());
-            }
-        }
-        if let Some(cls) = node
-            .get("window_properties")
-            .and_then(|p| p.get("class"))
+        let app = node
+            .get("app_id")
             .and_then(|v| v.as_str())
-        {
-            if !cls.is_empty() {
-                return Some(cls.to_string());
-            }
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                node.get("window_properties")
+                    .and_then(|p| p.get("class"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+        let win_id = node
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .map(|n| n.to_string());
+        if app.is_some() || win_id.is_some() {
+            return Some((app, win_id));
         }
     }
     for key in ["nodes", "floating_nodes"] {
         if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
             for child in arr {
-                if let Some(found) = find_focused_sway_app(child) {
+                if let Some(found) = find_focused_sway_node(child) {
                     return Some(found);
                 }
             }

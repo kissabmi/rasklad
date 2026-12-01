@@ -25,3 +25,56 @@ rasklad-linux = { path = "../rasklad-linux" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rasklad-windows = { path = "../rasklad-windows" }
+
+[package.metadata.deb]
+maintainer = "kissabmi <kissabmi@users.noreply.github.com>"
+copyright = "2026, kissabmi (MIT code; CC BY-SA 4.0 frequency data)"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+Lightweight cross-platform RU <-> EN (US QWERTY <-> RU JCUKEN) automatic \
+keyboard layout switcher and text corrector for Wayland, X11, and Windows."""
+section = "utils"
+priority = "optional"
+depends = "$auto"
+maintainer-scripts = "../../packaging/deb"
+assets = [
+    ["target/release/rasklad", "usr/bin/rasklad", "755"],
+    ["../../packaging/systemd/rasklad-helper.service", "lib/systemd/system/rasklad-helper.service", "644"],
+    ["../../packaging/systemd/rasklad-agent.service", "usr/lib/systemd/user/rasklad-agent.service", "644"],
+    ["../../packaging/systemd/rasklad.sysusers.conf", "usr/lib/sysusers.d/rasklad.conf", "644"],
+    ["../../packaging/udev/60-rasklad-uinput.rules", "lib/udev/rules.d/60-rasklad-uinput.rules", "644"],
+    ["../../packaging/xdg/rasklad.desktop", "usr/share/rasklad/rasklad.desktop", "644"],
+    ["../../extensions/gnome-shell/rasklad@kissabmi.github.io/metadata.json", "usr/share/rasklad/gnome-shell/rasklad@kissabmi.github.io/metadata.json", "644"],
+    ["../../extensions/gnome-shell/rasklad@kissabmi.github.io/extension.js", "usr/share/rasklad/gnome-shell/rasklad@kissabmi.github.io/extension.js", "644"],
+    ["../../LICENSE", "usr/share/doc/rasklad/LICENSE", "644"],
+    ["../../data/LICENSE-DATA", "usr/share/doc/rasklad/LICENSE-DATA", "644"],
+    ["../../THIRD_PARTY_LICENSES.md", "usr/share/doc/rasklad/THIRD_PARTY_LICENSES.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+license = "MIT AND CC-BY-SA-4.0"
+assets = [
+    { source = "target/release/rasklad", dest = "/usr/bin/rasklad", mode = "755" },
+    { source = "packaging/systemd/rasklad-helper.service", dest = "/usr/lib/systemd/system/rasklad-helper.service", mode = "644" },
+    { source = "packaging/systemd/rasklad-agent.service", dest = "/usr/lib/systemd/user/rasklad-agent.service", mode = "644" },
+    { source = "packaging/systemd/rasklad.sysusers.conf", dest = "/usr/lib/sysusers.d/rasklad.conf", mode = "644" },
+    { source = "packaging/udev/60-rasklad-uinput.rules", dest = "/usr/lib/udev/rules.d/60-rasklad-uinput.rules", mode = "644" },
+    { source = "packaging/xdg/rasklad.desktop", dest = "/usr/share/rasklad/rasklad.desktop", mode = "644" },
+    { source = "extensions/gnome-shell/rasklad@kissabmi.github.io/metadata.json", dest = "/usr/share/rasklad/gnome-shell/rasklad@kissabmi.github.io/metadata.json", mode = "644" },
+    { source = "extensions/gnome-shell/rasklad@kissabmi.github.io/extension.js", dest = "/usr/share/rasklad/gnome-shell/rasklad@kissabmi.github.io/extension.js", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/rasklad/LICENSE", mode = "644", doc = true },
+    { source = "data/LICENSE-DATA", dest = "/usr/share/licenses/rasklad/LICENSE-DATA", mode = "644", doc = true },
+    { source = "THIRD_PARTY_LICENSES.md", dest = "/usr/share/licenses/rasklad/THIRD_PARTY_LICENSES.md", mode = "644", doc = true },
+]
+post_install_script = """
+systemd-sysusers /usr/lib/sysusers.d/rasklad.conf >/dev/null 2>&1 || true
+udevadm control --reload-rules >/dev/null 2>&1 || true
+udevadm trigger --subsystem-match=misc --sysname-match=uinput >/dev/null 2>&1 || true
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl try-restart rasklad-helper.service >/dev/null 2>&1 || true
+"""
+pre_uninstall_script = """
+if [ "$1" -eq 0 ]; then
+  systemctl disable --now rasklad-helper.service >/dev/null 2>&1 || true
+fi
+"""

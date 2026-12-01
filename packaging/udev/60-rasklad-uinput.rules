@@ -1,0 +1,6 @@
+# Assign /dev/uinput ownership to the dedicated `rasklad` service group (mode 0660)
+# so `rasklad-helper.service` can create its virtual keyboard without adding desktop
+# users to `input` or adding `uaccess` from this package.
+# Note: later distro/user udev rules (e.g. 69-*/80-*) may independently add ACLs or
+# override group/mode on your system.
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", GROUP="rasklad", MODE="0660"

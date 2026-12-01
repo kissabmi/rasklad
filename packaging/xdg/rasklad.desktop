@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=rasklad
+Comment=Automatic RU <-> EN keyboard layout switcher
+Exec=rasklad agent
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

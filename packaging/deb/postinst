@@ -1,0 +1,24 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers /usr/lib/sysusers.d/rasklad.conf
+    elif ! id -u rasklad >/dev/null 2>&1; then
+        useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin rasklad
+    fi
+    # Verify both system user and matching group exist (required by rasklad-helper.service).
+    id -u rasklad >/dev/null 2>&1
+    getent group rasklad >/dev/null 2>&1
+
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules || true
+        udevadm trigger --subsystem-match=misc --sysname-match=uinput || true
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+        systemctl try-restart rasklad-helper.service >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

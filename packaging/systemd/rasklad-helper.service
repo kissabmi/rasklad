@@ -1,0 +1,34 @@
+[Unit]
+Description=rasklad low-level evdev/uinput keyboard helper
+Documentation=https://github.com/kissabmi/rasklad
+After=systemd-udevd.service systemd-logind.service
+Wants=systemd-logind.service
+
+[Service]
+Type=notify
+WatchdogSec=2s
+ExecStart=/usr/bin/rasklad helper --socket /run/rasklad/helper.sock
+User=rasklad
+Group=rasklad
+SupplementaryGroups=input
+RuntimeDirectory=rasklad
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=1s
+
+# Hardening: keep AF_NETLINK open (do NOT set PrivateNetwork=true so USB hotplug uevents work).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=/dev/uinput rw
+DeviceAllow=char-input r
+
+[Install]
+WantedBy=multi-user.target
