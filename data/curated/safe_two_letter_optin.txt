@@ -1,0 +1,34 @@
+# Strictly vetted unambiguous 2-letter Russian words when typed in EN QWERTY layout.
+# Used ONLY when `convert_safe_two_letter = true` in config.toml (disabled by default).
+# Every entry is a real common Russian word whose EN physical-key string does NOT collide
+# with common English words or CLI commands (`vs`, `he`, `to`, `in`, `no`, `ok`, `my`, `by`, `me`, `do`, `go` excluded).
+# Format: <en_keys> <ru_word>
+yt не
+lf да
+yf на
+jy он
+ns ты
+ds вы
+jn от
+lj до
+bp из
+bv им
+b[ их
+e; уж
+yj но
+pf за
+nt те
+nj то
+gj по
+cj со
+dj во
+ye ну
+yb ни
+xt че
+;t же
+[p хз
+uj го
+jq ой
+tq ей
+rj ко
+;b жи

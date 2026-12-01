@@ -1,0 +1,14 @@
+[package]
+name = "rasklad-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OS-agnostic RU <-> EN keyboard layout detection, dual-punctuation resolver, case fixer, and undo state machine for rasklad"
+
+[dependencies]
+fst.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true

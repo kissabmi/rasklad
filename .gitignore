@@ -1,0 +1,8 @@
+/target
+Cargo.lock.bak
+*.swp
+*.swo
+.DS_Store
+/data/raw/
+/dist/
+*.log

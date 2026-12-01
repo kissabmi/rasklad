@@ -1,0 +1,23 @@
+# Data & Model Licensing (`data/` and `crates/rasklad-core/data/`)
+
+All Rust source code, scripts, GNOME Shell extension, packaging files, and curated lists in
+`data/curated/` are licensed under the **MIT License** (see root `LICENSE`).
+
+The compiled frequency dictionaries and character n-gram tables in `crates/rasklad-core/data/`
+(`ru_words.fst`, `en_words.fst`, `ngrams.bin`) are derived from the following upstream datasets
+(see `data/MANIFEST.json` for exact pinned commits and SHA-256 checksums):
+
+1. **hermitdave/FrequencyWords** (2018 Russian and English word frequency lists)
+   - Upstream: https://github.com/hermitdave/FrequencyWords
+   - Pinned commit: `525f9b560de45753a5ea01069454e72e9aa541c6`
+   - Underlying corpus: OpenSubtitles2018 (OPUS)
+   - Data License: **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)**
+   - License text: https://creativecommons.org/licenses/by-sa/4.0/
+
+2. **rasklad curated lists** (`data/curated/*.txt`)
+   - Russian chat slang, CLI/programming protection list, acronym protection list, opt-in 2-letter table.
+   - License: **MIT License** (Copyright (c) 2026 kissabmi).
+
+Because the compiled binary tables (`ru_words.fst`, `en_words.fst`, `ngrams.bin`) incorporate
+frequency data derived from `hermitdave/FrequencyWords`, those derived data files are distributed
+under **CC BY-SA 4.0**. Anyone may rebuild them from upstream sources using `tools/build_models.py`.
