@@ -292,10 +292,8 @@ pub fn read_ax_selected_text(snapshot: &MacFocusSnapshot) -> Option<String> {
     }
 }
 
-/// Attempt AX-native in-place replacement of `AXSelectedText` on the verified element without
-/// touching `NSPasteboard` at all! Returns `true` only if `AXSelectedText` is settable and
-/// `AXUIElementSetAttributeValue` succeeded.
-pub fn try_replace_ax_selected_text(snapshot: &MacFocusSnapshot, replacement: &str) -> bool {
+/// Read-only check whether `AXSelectedText` is settable on the verified element.
+pub fn is_ax_selected_text_settable(snapshot: &MacFocusSnapshot) -> bool {
     if snapshot.secure_input || !snapshot.ax_trusted {
         return false;
     }
@@ -308,12 +306,26 @@ pub fn try_replace_ax_selected_text(snapshot: &MacFocusSnapshot, replacement: &s
             return false;
         };
         let mut settable: u8 = 0;
-        if AXUIElementIsAttributeSettable(elem_ref, k_sel.as_ptr() as CFStringRef, &mut settable)
-            != K_AX_ERROR_SUCCESS
-            || settable == 0
-        {
+        AXUIElementIsAttributeSettable(elem_ref, k_sel.as_ptr() as CFStringRef, &mut settable)
+            == K_AX_ERROR_SUCCESS
+            && settable != 0
+    }
+}
+
+/// Write `AXSelectedText` directly on the verified element (without touching `NSPasteboard`).
+/// Caller should verify `is_ax_selected_text_settable` and commit IPC cancellation state first!
+pub fn set_ax_selected_text(snapshot: &MacFocusSnapshot, replacement: &str) -> bool {
+    if snapshot.secure_input || !snapshot.ax_trusted {
+        return false;
+    }
+    let Some(ref elem) = snapshot.element else {
+        return false;
+    };
+    let elem_ref = elem.as_mut_ptr() as AXUIElementRef;
+    unsafe {
+        let Some(k_sel) = cf_string("AXSelectedText") else {
             return false;
-        }
+        };
         let Some(val) = cf_string(replacement) else {
             return false;
         };

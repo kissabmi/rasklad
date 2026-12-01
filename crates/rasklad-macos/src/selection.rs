@@ -10,8 +10,8 @@
 
 use crate::control::{CANCEL_STATE_CANCELLED, CANCEL_STATE_COMMITTED, CANCEL_STATE_PENDING};
 use crate::focus::{
-    is_secure_input_enabled, probe_focus_ax, read_ax_selected_text, read_ax_selection_state,
-    try_replace_ax_selected_text, AxSelectionState, MacFocusSnapshot,
+    is_ax_selected_text_settable, is_secure_input_enabled, probe_focus_ax, read_ax_selected_text,
+    read_ax_selection_state, set_ax_selected_text, AxSelectionState, MacFocusSnapshot,
 };
 use crate::inject::send_cmd_copy_or_paste;
 use crate::tray::MainThreadBroker;
@@ -121,8 +121,9 @@ fn check_not_cancelled(cancel_state: Option<&AtomicU8>) -> Result<(), String> {
 }
 
 /// Atomically claim the irreversible commit slot (`PENDING -> COMMITTED`) immediately before
-/// mutating the target text (AX write or `Cmd+V`). Guarantees mutual exclusion against an IPC
-/// timeout cancellation so the agent can NEVER mutate user text after the CLI already timed out!
+/// mutating the target text (AX write or `Cmd+V`). State transitions are strictly monotonic
+/// (`PENDING -> COMMITTED` or `PENDING -> CANCELLED`, never reverted!) so the agent can NEVER
+/// mutate user text after the CLI already timed out!
 fn try_commit_mutation(cancel_state: Option<&AtomicU8>) -> Result<(), String> {
     if let Some(state) = cancel_state {
         if state
@@ -138,19 +139,6 @@ fn try_commit_mutation(cancel_state: Option<&AtomicU8>) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Release a speculative commit back to `PENDING` if an AX-native attempt did not actually write
-/// and we are falling back to Path 2.
-fn uncommit_for_fallback(cancel_state: Option<&AtomicU8>) {
-    if let Some(state) = cancel_state {
-        let _ = state.compare_exchange(
-            CANCEL_STATE_COMMITTED,
-            CANCEL_STATE_PENDING,
-            Ordering::SeqCst,
-            Ordering::Acquire,
-        );
-    }
 }
 
 /// Execute serialized, fail-closed selected-text conversion.
@@ -180,14 +168,17 @@ pub fn convert_selected_text(
     let (converted, _target) = convert_selection_text_with_variant(&ax_selected, None, ru_variant);
 
     // Path 1 (preferred): AX-native replacement — never touches NSPasteboard at all!
-    // Atomically commit AFTER all blocking AX checks and RIGHT BEFORE the AX write!
+    // Perform read-only settable probe FIRST, then monotonically commit (`PENDING -> COMMITTED`)
+    // RIGHT BEFORE `AXUIElementSetAttributeValue` (never falling back after commit!).
     let live_before_ax = verify_allowed_target(broker, config, Some(&focus_before))?;
-    if read_ax_selected_text(&live_before_ax).as_deref() == Some(ax_selected.as_str()) {
+    if read_ax_selected_text(&live_before_ax).as_deref() == Some(ax_selected.as_str())
+        && is_ax_selected_text_settable(&live_before_ax)
+    {
         try_commit_mutation(cancel_state)?;
-        if try_replace_ax_selected_text(&live_before_ax, &converted) {
+        if set_ax_selected_text(&live_before_ax, &converted) {
             return Ok(converted);
         }
-        uncommit_for_fallback(cancel_state);
+        return Err("AXSelectedText write failed on settable control".into());
     }
 
     // Path 2: Clipboard fallback — refuse BEFORE Cmd+C if existing clipboard cannot be fully restored!
