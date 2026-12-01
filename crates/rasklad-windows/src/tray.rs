@@ -181,7 +181,7 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            let cmd = (w_param.0 & 0xFFFF) as usize;
+            let cmd = w_param.0 & 0xFFFF;
             if let Some(ctx) = TRAY_CTX.get() {
                 let tx = ctx.lock().ok().map(|s| s.tx.clone());
                 match cmd {
