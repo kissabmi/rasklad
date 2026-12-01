@@ -96,6 +96,7 @@ pub fn spawn_control_server(
     let lock_path = parent.join("agent.lock");
     let lock_file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)

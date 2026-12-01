@@ -9,8 +9,8 @@
 //!   ONLY after confirming target paste consumption while `changeCount` still belongs to our operation.
 
 use crate::focus::{
-    is_secure_input_enabled, probe_focus_ax, read_ax_selected_text, try_replace_ax_selected_text,
-    MacFocusSnapshot,
+    is_secure_input_enabled, probe_focus_ax, read_ax_selected_text, read_ax_selection_state,
+    try_replace_ax_selected_text, AxSelectionState, MacFocusSnapshot,
 };
 use crate::inject::send_cmd_copy_or_paste;
 use crate::tray::MainThreadBroker;
@@ -19,6 +19,7 @@ use objc2_foundation::NSString;
 use rasklad_core::{
     convert_selection_text_with_variant, AppProfile, FieldState, RaskladConfig, RuVariant,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -111,6 +112,13 @@ fn inspect_pasteboard_types(pb: &NSPasteboard) -> (bool, bool) {
     (concealed, only_plain)
 }
 
+fn check_not_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), String> {
+    if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("selection conversion cancelled (caller timed out)".into());
+    }
+    Ok(())
+}
+
 /// Execute serialized, fail-closed selected-text conversion.
 /// When `bound_focus` is `Some`, verifies the live focused control still matches that exact target.
 pub fn convert_selected_text(
@@ -118,11 +126,13 @@ pub fn convert_selected_text(
     config: &RaskladConfig,
     ru_variant: RuVariant,
     bound_focus: Option<&MacFocusSnapshot>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let _guard = CLIPBOARD_LOCK
         .lock()
         .map_err(|_| "clipboard lock poisoned".to_string())?;
 
+    check_not_cancelled(cancelled)?;
     let focus_before = verify_allowed_target(broker, config, bound_focus)?;
 
     // Require confirmed AX selection so we never blindly copy/paste arbitrary clipboard state.
@@ -136,6 +146,7 @@ pub fn convert_selected_text(
     let (converted, _target) = convert_selection_text_with_variant(&ax_selected, None, ru_variant);
 
     // Path 1 (preferred): AX-native replacement — never touches NSPasteboard at all!
+    check_not_cancelled(cancelled)?;
     let live_before_ax = verify_allowed_target(broker, config, Some(&focus_before))?;
     if read_ax_selected_text(&live_before_ax).as_deref() == Some(ax_selected.as_str())
         && try_replace_ax_selected_text(&live_before_ax, &converted)
@@ -144,6 +155,7 @@ pub fn convert_selected_text(
     }
 
     // Path 2: Clipboard fallback — refuse BEFORE Cmd+C if existing clipboard cannot be fully restored!
+    check_not_cancelled(cancelled)?;
     let snap_before = broker.run_sync(snapshot_pasteboard_main)?;
     if !snap_before.restorable {
         return Err(
@@ -152,6 +164,7 @@ pub fn convert_selected_text(
         );
     }
 
+    check_not_cancelled(cancelled)?;
     if !send_cmd_copy_or_paste(true) {
         return Err("failed to post Cmd+C".into());
     }
@@ -182,7 +195,11 @@ pub fn convert_selected_text(
         );
     }
 
-    // Re-verify exact target + selection before atomically writing converted text to clipboard.
+    // Re-verify cancellation, exact target + selection before atomically writing converted text.
+    if check_not_cancelled(cancelled).is_err() {
+        restore_atomically(broker, copied.change_count, &snap_before);
+        return Err("selection conversion cancelled (caller timed out)".into());
+    }
     let live_before_write = verify_allowed_target(broker, config, Some(&focus_before))?;
     if read_ax_selected_text(&live_before_write).as_deref() != Some(ax_selected.as_str()) {
         restore_atomically(broker, copied.change_count, &snap_before);
@@ -195,7 +212,11 @@ pub fn convert_selected_text(
         write_pasteboard_if_count_main(expected_copy_count, &converted_clone)
     })??;
 
-    // Re-verify target, selection, AND clipboard ownership (`changeCount`) right before Cmd+V!
+    // Re-verify cancellation, target, selection, AND clipboard ownership right before Cmd+V!
+    if check_not_cancelled(cancelled).is_err() {
+        restore_atomically(broker, our_change_count, &snap_before);
+        return Err("selection conversion cancelled (caller timed out)".into());
+    }
     let live_before_paste = verify_allowed_target(broker, config, Some(&focus_before))?;
     if read_ax_selected_text(&live_before_paste).as_deref() != Some(ax_selected.as_str()) {
         restore_atomically(broker, our_change_count, &snap_before);
@@ -210,25 +231,34 @@ pub fn convert_selected_text(
         return Err("failed to post Cmd+V".into());
     }
 
-    // Wait up to 250 ms for target app to consume the paste (observed via AXSelectedText change)
-    // before restoring previous plain text (or clearing originally empty clipboard) atomically.
+    // Wait up to 250 ms for target app to confirm paste consumption via a valid AXSelectedText
+    // observation (`Empty` or different `Selected` text — NEVER treating AX errors as confirmed!).
+    // On timeout, do NOT restore the old clipboard before returning Err so a late Cmd+V cannot
+    // paste stale previous clipboard contents into the user's document!
     let paste_deadline = Instant::now() + Duration::from_millis(250);
     let mut paste_confirmed = false;
     while Instant::now() < paste_deadline {
         std::thread::sleep(Duration::from_millis(15));
         if let Ok(live) = verify_allowed_target(broker, config, Some(&focus_before)) {
-            if read_ax_selected_text(&live).as_deref() != Some(ax_selected.as_str()) {
-                paste_confirmed = true;
-                break;
+            match read_ax_selection_state(&live) {
+                AxSelectionState::Empty => {
+                    paste_confirmed = true;
+                    break;
+                }
+                AxSelectionState::Selected(ref s) if s != &ax_selected => {
+                    paste_confirmed = true;
+                    break;
+                }
+                AxSelectionState::Selected(_) | AxSelectionState::Unknown => {}
             }
         } else {
             break;
         }
     }
-    restore_atomically(broker, our_change_count, &snap_before);
     if !paste_confirmed {
         return Err("target application did not confirm paste within timeout".into());
     }
+    restore_atomically(broker, our_change_count, &snap_before);
 
     Ok(converted)
 }

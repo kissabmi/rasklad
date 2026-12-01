@@ -34,13 +34,18 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
 
     # Detect whether an external (e.g. Homebrew) rasklad agent is currently running so we
     # never stop it over the shared control socket or remove its live agent.lock directory!
+    # Fail-closed: if `ps` fails, assume an external agent may exist and preserve shared cache dir.
     EXTERNAL_AGENT="0"
-    while IFS= read -r proc_args; do
-      case "$proc_args" in
-        "${HOME}/.local/bin/rasklad "*|"${HOME}/.local/bin/rasklad") ;;
-        *"/rasklad agent"*|"rasklad agent"*) EXTERNAL_AGENT="1" ;;
-      esac
-    done < <(ps -Ao args= 2>/dev/null || true)
+    if PS_OUT="$(ps -Ao args= 2>/dev/null)"; then
+      while IFS= read -r proc_args; do
+        case "$proc_args" in
+          "${HOME}/.local/bin/rasklad "*|"${HOME}/.local/bin/rasklad") ;;
+          *"/rasklad agent"*|"rasklad agent"*) EXTERNAL_AGENT="1" ;;
+        esac
+      done <<< "$PS_OUT"
+    else
+      EXTERNAL_AGENT="1"
+    fi
 
     U_BIN="$(read_kv "$USER_MANIFEST" USER_BIN)"
     if [[ "$EXTERNAL_AGENT" == "0" && "$U_BIN" == "${HOME}/.local/bin/rasklad" && -x "$U_BIN" ]]; then

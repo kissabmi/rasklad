@@ -28,6 +28,7 @@ const KVK_V: u16 = 0x09;
 #[derive(Debug, Clone, Copy)]
 pub struct QueuedMacKey {
     pub hold_id: u64,
+    pub focus_epoch: u64,
     pub keycode: u16,
     pub is_up: bool,
     pub flags: CGEventFlags,

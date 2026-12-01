@@ -270,8 +270,13 @@ fn run_worker_loop(
                     {
                         continue;
                     }
-                    let res =
-                        convert_selected_text(&broker, engine.config(), engine.ru_variant(), None);
+                    let res = convert_selected_text(
+                        &broker,
+                        engine.config(),
+                        engine.ru_variant(),
+                        None,
+                        msg.cancelled.as_deref(),
+                    );
                     if let Some(reply_tx) = msg.reply {
                         let resp = match res {
                             Ok(converted) => ControlResponse::Ok {
@@ -322,9 +327,16 @@ fn run_worker_loop(
                     engine.clear_all_buffers();
                     undo_armed = false;
                     // Only replay queued keys for this timed-out hold if target focus did NOT change!
+                    let cur_epoch = tap_shared.focus_epoch.load(Ordering::Acquire);
                     let same = verify_target_only(&broker, &live_focus);
                     if same {
-                        drain_queued_and_replay_safe(&mut consumers, hold_id, &mut engine, true);
+                        drain_queued_and_replay_safe(
+                            &mut consumers,
+                            hold_id,
+                            cur_epoch,
+                            &mut engine,
+                            true,
+                        );
                     } else {
                         drain_queued_discard_for(&mut consumers, hold_id);
                     }
@@ -398,6 +410,7 @@ fn run_worker_loop(
                                     engine.config(),
                                     engine.ru_variant(),
                                     Some(&live_focus),
+                                    None,
                                 );
                             }
                             EngineAction::Replace(_) => {
@@ -423,6 +436,14 @@ fn run_worker_loop(
                 supported,
                 undo_armed,
             ));
+        }
+
+        // 2b. Rescue any late-arriving queued physical keys pushed by a preempted tap callback
+        // after a previous hold finished closing (replay if same focus_epoch & target, else drop).
+        if !tap_shared.replaying_active.load(Ordering::Acquire) && !consumers.queue_rx.is_empty() {
+            let cur_epoch = tap_shared.focus_epoch.load(Ordering::Acquire);
+            let same = verify_target_only(&broker, &live_focus);
+            rescue_orphaned_queued_keys(&mut consumers, cur_epoch, same, &mut engine);
         }
 
         // 3. Periodically refresh Secure Input, AX focus, TIS input source, status, and menu bar.
@@ -605,6 +626,7 @@ fn handle_held_action(
                 engine.config(),
                 engine.ru_variant(),
                 Some(expected_focus),
+                None,
             );
             let same = verify_target_live(false).is_some();
             finish_hold_drain(hold_id, same, tap_shared, consumers, engine, false);
@@ -648,14 +670,18 @@ fn handle_held_action(
                     layout_ok = switched_source_id.is_some();
                 }
 
-                // Re-verify epoch, live target (`CFEqual`), confirmed empty AX selection (fail-closed!),
-                // clear modifiers, AND final epoch check right before the first Backspace!
+                // Re-verify confirmed empty AX selection (fail-closed!), THEN re-check clear modifiers,
+                // Secure Input, and focus_epoch AFTER the blocking AX call right before Backspace!
                 if layout_ok {
                     if let Some(live_now) = verify_target_live(true) {
+                        let no_selection = has_non_empty_ax_selection(&live_now) == Some(false);
                         let mods_clear =
                             (tap_shared.live_flags.load(Ordering::Acquire) & blocking_mods) == 0;
-                        let no_selection = has_non_empty_ax_selection(&live_now) == Some(false);
-                        if mods_clear && no_selection && hold_still_active() {
+                        if no_selection
+                            && mods_clear
+                            && !is_secure_input_enabled()
+                            && hold_still_active()
+                        {
                             let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
                             applied =
                                 send_replacement(plan.backspaces, &plan.replacement_text, trig_kc);
@@ -743,10 +769,14 @@ fn handle_held_action(
 
                 if switched_source_id.is_some() {
                     if let Some(live_now) = verify_target_live(true) {
+                        let no_selection = has_non_empty_ax_selection(&live_now) == Some(false);
                         let mods_clear =
                             (tap_shared.live_flags.load(Ordering::Acquire) & blocking_mods) == 0;
-                        let no_selection = has_non_empty_ax_selection(&live_now) == Some(false);
-                        if mods_clear && no_selection && hold_still_active() {
+                        if no_selection
+                            && mods_clear
+                            && !is_secure_input_enabled()
+                            && hold_still_active()
+                        {
                             let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
                             applied =
                                 send_replacement(plan.backspaces, &plan.restore_text, trig_kc);
@@ -841,15 +871,17 @@ fn finish_hold_drain(
     engine: &mut Engine,
     drop_enter: bool,
 ) {
+    let cur_epoch = tap_shared.focus_epoch.load(Ordering::Acquire);
     if same_target {
-        drain_queued_and_replay_safe(consumers, hold_id, engine, drop_enter);
+        drain_queued_and_replay_safe(consumers, hold_id, cur_epoch, engine, drop_enter);
     } else {
         drain_queued_discard_for(consumers, hold_id);
         engine.clear_all_buffers();
     }
     tap_shared.begin_closing_hold(hold_id);
-    if same_target {
-        drain_queued_and_replay_safe(consumers, hold_id, engine, drop_enter);
+    let post_epoch = tap_shared.focus_epoch.load(Ordering::Acquire);
+    if same_target && post_epoch == cur_epoch {
+        drain_queued_and_replay_safe(consumers, hold_id, post_epoch, engine, drop_enter);
     } else {
         drain_queued_discard_for(consumers, hold_id);
     }
@@ -869,24 +901,56 @@ fn drain_queued_discard_for(consumers: &mut TapConsumers, hold_id: u64) {
     }
 }
 
+fn rescue_orphaned_queued_keys(
+    consumers: &mut TapConsumers,
+    cur_epoch: u64,
+    same_target: bool,
+    engine: &mut Engine,
+) {
+    let mut replay_batch: Vec<QueuedMacKey> = Vec::new();
+    while let Ok(q) = consumers.queue_rx.pop() {
+        if same_target && q.focus_epoch == cur_epoch {
+            replay_batch.push(q);
+        }
+    }
+    if replay_batch.is_empty() {
+        return;
+    }
+    send_queued_keys(&replay_batch, false);
+    let now = Instant::now();
+    for q in replay_batch {
+        let key = PhysicalKey::from_macos_keycode(q.keycode);
+        let mods = mods_from_cg_flags(q.flags);
+        let layout_before = engine.layout();
+        let act = if !q.is_up {
+            engine.on_key_down(key, mods, now)
+        } else {
+            engine.on_key_up(key, now)
+        };
+        match act {
+            EngineAction::Replace(_) => engine.rollback_unconfirmed_replacement(layout_before),
+            EngineAction::Undo(_) => engine.rollback_unconfirmed_undo(layout_before, false),
+            EngineAction::Pass | EngineAction::ConvertSelection => {}
+        }
+    }
+}
+
 fn drain_queued_and_replay_safe(
     consumers: &mut TapConsumers,
     hold_id: u64,
+    cur_epoch: u64,
     engine: &mut Engine,
     drop_enter: bool,
 ) {
     let mut batch: Vec<QueuedMacKey> = Vec::new();
     while let Ok(q) = consumers.queue_rx.peek() {
-        if q.hold_id < hold_id {
-            // Discard any stale orphaned entry from an older closed/timed-out hold so head never stalls.
-            let _ = consumers.queue_rx.pop();
-            continue;
-        }
         if q.hold_id > hold_id {
             break;
         }
         if let Ok(item) = consumers.queue_rx.pop() {
-            batch.push(item);
+            if item.hold_id == hold_id || item.focus_epoch == cur_epoch {
+                batch.push(item);
+            }
         }
     }
     if batch.is_empty() {

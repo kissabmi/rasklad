@@ -245,36 +245,50 @@ pub fn probe_focus_ax(frontmost_pid: i32, bundle_id: Option<String>) -> MacFocus
     }
 }
 
-/// Check whether the retained focused element currently has a non-empty text selection.
-/// Returns `Some(true)` if text is selected (so Backspace would delete selected text rather than
-/// our typed word!), `Some(false)` if empty selection, `None` if AX cannot report it.
-pub fn has_non_empty_ax_selection(snapshot: &MacFocusSnapshot) -> Option<bool> {
+/// Result of probing `AXSelectedText` on a retained focused control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AxSelectionState {
+    Selected(String),
+    Empty,
+    /// Attribute unsupported, AX error, Secure Input active, or untrusted process.
+    Unknown,
+}
+
+/// Probe `AXSelectedText` distinguishing confirmed empty selection (`Empty`),
+/// non-empty selection (`Selected`), and unsupported/failed AX queries (`Unknown`).
+pub fn read_ax_selection_state(snapshot: &MacFocusSnapshot) -> AxSelectionState {
     if snapshot.secure_input || !snapshot.ax_trusted {
-        return None;
+        return AxSelectionState::Unknown;
     }
-    let elem = snapshot.element.as_ref()?;
+    let Some(ref elem) = snapshot.element else {
+        return AxSelectionState::Unknown;
+    };
     let elem_ref = elem.as_mut_ptr() as AXUIElementRef;
     unsafe {
         match copy_ax_string_attr(elem_ref, "AXSelectedText") {
-            AxAttr::Value(s) => Some(!s.is_empty()),
-            AxAttr::Missing => Some(false),
-            AxAttr::Error => None,
+            AxAttr::Value(s) if !s.is_empty() => AxSelectionState::Selected(s),
+            AxAttr::Value(_) | AxAttr::NoValue => AxSelectionState::Empty,
+            AxAttr::Unsupported | AxAttr::Error => AxSelectionState::Unknown,
         }
     }
 }
 
-/// Read `AXSelectedText` directly from a verified `MacFocusSnapshot`'s retained `AXUIElement`.
-pub fn read_ax_selected_text(snapshot: &MacFocusSnapshot) -> Option<String> {
-    if snapshot.secure_input || !snapshot.ax_trusted {
-        return None;
+/// Check whether the retained focused element currently has a non-empty text selection.
+/// Returns `Some(true)` if text is selected, `Some(false)` ONLY if `AXSelectedText` is supported
+/// and confirmed empty, and `None` if unsupported or AX failed (fail-closed!).
+pub fn has_non_empty_ax_selection(snapshot: &MacFocusSnapshot) -> Option<bool> {
+    match read_ax_selection_state(snapshot) {
+        AxSelectionState::Selected(_) => Some(true),
+        AxSelectionState::Empty => Some(false),
+        AxSelectionState::Unknown => None,
     }
-    let elem = snapshot.element.as_ref()?;
-    let elem_ref = elem.as_mut_ptr() as AXUIElementRef;
-    unsafe {
-        match copy_ax_string_attr(elem_ref, "AXSelectedText") {
-            AxAttr::Value(s) if !s.is_empty() => Some(s),
-            _ => None,
-        }
+}
+
+/// Read non-empty `AXSelectedText` directly from a verified `MacFocusSnapshot`'s retained `AXUIElement`.
+pub fn read_ax_selected_text(snapshot: &MacFocusSnapshot) -> Option<String> {
+    match read_ax_selection_state(snapshot) {
+        AxSelectionState::Selected(s) => Some(s),
+        AxSelectionState::Empty | AxSelectionState::Unknown => None,
     }
 }
 
@@ -310,7 +324,8 @@ pub fn try_replace_ax_selected_text(snapshot: &MacFocusSnapshot, replacement: &s
 
 enum AxAttr {
     Value(String),
-    Missing,
+    NoValue,
+    Unsupported,
     Error,
 }
 
@@ -323,14 +338,15 @@ unsafe fn copy_ax_string_attr(elem: AXUIElementRef, name: &str) -> AxAttr {
     match err {
         K_AX_ERROR_SUCCESS => {
             let Some(owned) = CfOwned::from_owned(raw) else {
-                return AxAttr::Missing;
+                return AxAttr::NoValue;
             };
             match cf_string_to_rust(owned.as_ptr()) {
                 Some(s) => AxAttr::Value(s),
                 None => AxAttr::Error,
             }
         }
-        K_AX_ERROR_NO_VALUE | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED => AxAttr::Missing,
+        K_AX_ERROR_NO_VALUE => AxAttr::NoValue,
+        K_AX_ERROR_ATTRIBUTE_UNSUPPORTED => AxAttr::Unsupported,
         _ => AxAttr::Error,
     }
 }

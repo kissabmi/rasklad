@@ -139,14 +139,21 @@ impl TapShared {
         self.policy_bits.store(bits, Ordering::Release);
     }
 
-    /// Signal tap to stop queuing additional keys for `hold_id` and wait (<= 2 ms) for any
-    /// in-flight 0-ms lock-free `tap_callback` to finish pushing before the worker's final drain.
+    /// Signal tap to stop queuing additional keys for `hold_id` and wait (<= 5 ms, yielding after
+    /// brief spin) for any in-flight 0-ms lock-free `tap_callback` to finish pushing before the
+    /// worker's final drain.
     pub fn begin_closing_hold(&self, hold_id: u64) {
         if self.active_hold_id.load(Ordering::SeqCst) == hold_id {
             self.closing_hold_id.store(hold_id, Ordering::SeqCst);
-            let deadline = Instant::now() + Duration::from_millis(2);
+            let deadline = Instant::now() + Duration::from_millis(5);
+            let mut spins = 0u32;
             while self.tap_in_cb.load(Ordering::SeqCst) && Instant::now() < deadline {
-                std::hint::spin_loop();
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
             }
         }
     }
@@ -290,7 +297,7 @@ pub fn run_tap_thread(shared: Arc<TapShared>, producers: TapProducers) {
                 release: None,
                 copy_description: None,
             };
-            let timer = CfOwned::from_owned(CFRunLoopTimerCreate(
+            let Some(timer) = CfOwned::from_owned(CFRunLoopTimerCreate(
                 std::ptr::null(),
                 CFAbsoluteTimeGetCurrent() + 0.03,
                 0.03,
@@ -298,24 +305,34 @@ pub fn run_tap_thread(shared: Arc<TapShared>, producers: TapProducers) {
                 0,
                 watchdog_timer_callback as CFRunLoopTimerCallBack,
                 &mut timer_ctx,
-            ) as CFTypeRef);
-            // If watchdog timer failed to initialize, disallow hold suppression completely!
-            ctx.watchdog_ok = timer.is_some();
+            ) as CFTypeRef) else {
+                // Never enter `CFRunLoopRun()` without the 30 ms watchdog/shutdown timer!
+                CFMachPortInvalidate(port_owned.as_mut_ptr());
+                ctx.port = std::ptr::null_mut();
+                ctx.watchdog_ok = false;
+                shared.tap_enabled.store(false, Ordering::Release);
+                for _ in 0..20 {
+                    if shared.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            };
+            ctx.watchdog_ok = true;
 
             let rl = CFRunLoopGetCurrent();
             shared.tap_runloop_ptr.store(rl as usize, Ordering::SeqCst);
 
             CFRunLoopAddSource(rl, source.as_mut_ptr(), kCFRunLoopCommonModes);
-            if let Some(ref t) = timer {
-                CFRunLoopAddTimer(rl, t.as_mut_ptr(), kCFRunLoopCommonModes);
-            }
+            CFRunLoopAddTimer(rl, timer.as_mut_ptr(), kCFRunLoopCommonModes);
             CGEventTapEnable(port, 1);
             shared
                 .tap_enabled
                 .store(CGEventTapIsEnabled(port) != 0, Ordering::Release);
 
             // Re-check shutdown AFTER publishing `tap_runloop_ptr` (`SeqCst` Dekker pair with
-            // `stop_tap_loop`) so teardown can never hang in `CFRunLoopRun()`.
+            // `stop_tap_loop`), backed by the 30 ms watchdog shutdown check so teardown never hangs!
             if !shared.shutdown.load(Ordering::SeqCst) {
                 CFRunLoopRun();
             }
@@ -323,9 +340,7 @@ pub fn run_tap_thread(shared: Arc<TapShared>, producers: TapProducers) {
             shared.tap_runloop_ptr.store(0, Ordering::SeqCst);
             shared.tap_enabled.store(false, Ordering::Release);
             ctx.port = std::ptr::null_mut();
-            if let Some(ref t) = timer {
-                CFRunLoopTimerInvalidate(t.as_mut_ptr());
-            }
+            CFRunLoopTimerInvalidate(timer.as_mut_ptr());
             CFMachPortInvalidate(port_owned.as_mut_ptr());
         }
         break;
@@ -486,6 +501,7 @@ unsafe extern "C" fn tap_callback(
                     .queue_tx
                     .push(QueuedMacKey {
                         hold_id: cur_hid,
+                        focus_epoch: ctx.shared.focus_epoch.load(Ordering::Acquire),
                         keycode,
                         is_up,
                         flags,
