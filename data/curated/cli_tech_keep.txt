@@ -41,6 +41,7 @@ code
 conf
 config
 const
+cp
 cpu
 cron
 crypto
@@ -51,9 +52,11 @@ curl
 daemon
 dbg
 dbus
+dd
 deb
 debug
 dev
+df
 dhcp
 diff
 dig
@@ -84,8 +87,8 @@ epoll
 esc
 etc
 evdev
-exec
 exe
+exec
 exit
 ext
 false
@@ -134,9 +137,9 @@ hkl
 home
 host
 html
+htop
 http
 https
-htop
 hypr
 hyprctl
 hyprland
@@ -161,8 +164,8 @@ iso
 iter
 java
 jit
-jpg
 jpeg
+jpg
 js
 json
 jsx
@@ -193,8 +196,8 @@ log
 logind
 ls
 lsp
-lua
 lto
+lua
 mac
 macos
 make
@@ -218,6 +221,7 @@ mv
 nano
 nas
 nat
+nc
 net
 netlink
 nginx
@@ -331,6 +335,7 @@ sort
 sql
 sqlite
 src
+ss
 ssd
 ssh
 sshd
@@ -398,13 +403,14 @@ use
 user
 usr
 utf
-utf8
 utf16
+utf8
 uuid
 val
 var
 vec
 vga
+vi
 vim
 vk
 vm

@@ -1,8 +1,20 @@
 {
   "upstream_frequency_words_commit": "525f9b560de45753a5ea01069454e72e9aa541c6",
-  "ru_words_count": 120125,
-  "en_words_count": 80223,
+  "ru_words_count": 120368,
+  "en_words_count": 80300,
   "inputs": {
+    "data/curated/cli_tech_keep.txt": {
+      "bytes": 2404,
+      "sha256": "da2490777b83c6f4dc9d3281a069f5b441370e36161201d19e6e4dca27304d37"
+    },
+    "data/curated/slang_en.txt": {
+      "bytes": 1159,
+      "sha256": "4caca5800745b1e53f506bb1017d99bf07b88479c8c48bc61ec1e0eebbae0f31"
+    },
+    "data/curated/slang_ru.txt": {
+      "bytes": 8517,
+      "sha256": "04e959591a46c8d796db8fb5bbba1e307820a63301d0e9c66df007aaeecaedb2"
+    },
     "data/raw/en_full.txt": {
       "bytes": 19977552,
       "sha256": "7fea67ab954e2c01df6c608c9826e594cf36f8823b3243554f88245fb75dc506"
@@ -14,16 +26,16 @@
   },
   "outputs": {
     "crates/rasklad-core/data/en_words.fst": {
-      "bytes": 553777,
-      "sha256": "c1b696919634e20af6f428545e57b83333d0300c184861dc1e619e46885b1824"
+      "bytes": 554611,
+      "sha256": "8ebfbf704712757e82675f6d1c20754bcde95e7c3d88da7e3463cd5564d51972"
     },
     "crates/rasklad-core/data/ngrams.bin": {
       "bytes": 114892,
       "sha256": "bf0f849f78b42b68967c21bc20ebebd405f4fd3beac9fb247f53176a51e14e2b"
     },
     "crates/rasklad-core/data/ru_words.fst": {
-      "bytes": 1070302,
-      "sha256": "a649eb16594550558afa3b72822b4e82a0986558925cf9011dd3c6e5fd0583a0"
+      "bytes": 1072917,
+      "sha256": "6eb90aef6d579e66f4aa0c0d0627771ee9387d60b0ece2294dd251cd8fd61684"
     }
   }
 }

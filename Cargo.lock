@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "model-compiler"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fst",
  "serde",
@@ -931,7 +931,7 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 
 [[package]]
 name = "rasklad"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "rasklad-core",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "rasklad-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fst",
  "serde",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "rasklad-ipc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "rasklad-core",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "rasklad-linux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "evdev",
  "ksni",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "rasklad-macos"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "objc2",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "rasklad-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rasklad-core",
  "rasklad-ipc",

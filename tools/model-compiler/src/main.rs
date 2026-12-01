@@ -269,6 +269,18 @@ fn main() {
         "data/raw/en_full.txt".to_string(),
         sha256_file(&en_raw_path),
     );
+    inputs.insert(
+        "data/curated/slang_ru.txt".to_string(),
+        sha256_file(&curated_dir.join("slang_ru.txt")),
+    );
+    inputs.insert(
+        "data/curated/slang_en.txt".to_string(),
+        sha256_file(&curated_dir.join("slang_en.txt")),
+    );
+    inputs.insert(
+        "data/curated/cli_tech_keep.txt".to_string(),
+        sha256_file(&curated_dir.join("cli_tech_keep.txt")),
+    );
 
     let (mut ru_map, ru_raw) = parse_freq_file(&ru_raw_path, true, MAX_RU_WORDS);
     let (mut en_map, en_raw) = parse_freq_file(&en_raw_path, false, MAX_EN_WORDS);
@@ -277,7 +289,15 @@ fn main() {
         let norm = fold_ru(&word);
         if norm.chars().count() >= 2 && norm.chars().all(|c| ru_idx(c).is_some()) {
             let entry = ru_map.entry(norm).or_insert(0);
-            *entry = (*entry).max(860);
+            *entry = (*entry).max(720);
+        }
+    }
+
+    for word in load_lines(&curated_dir.join("slang_en.txt")) {
+        let norm = word.to_ascii_lowercase();
+        if norm.len() >= 2 && norm.chars().all(|c| en_idx(c).is_some()) {
+            let entry = en_map.entry(norm).or_insert(0);
+            *entry = (*entry).max(720);
         }
     }
 
