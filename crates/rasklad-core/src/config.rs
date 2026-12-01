@@ -83,7 +83,7 @@ impl Default for RaskladConfig {
             fix_double_caps: true,
             fix_inverted_capslock: true,
             undo_on_immediate_backspace: true,
-            auto_learn_on_undo: true,
+            auto_learn_on_undo: false,
             strict_password_guard: cfg!(target_os = "macos"),
             manual_hotkey: if cfg!(target_os = "macos") {
                 "ctrl_shift_space".to_string()

@@ -5,8 +5,9 @@ use ksni::blocking::TrayMethods;
 use ksni::{menu::StandardItem, MenuItem, Tray};
 use rasklad_core::Layout;
 use rasklad_ipc::ControlRequest;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 #[derive(Debug, Clone)]
 pub struct TrayState {
@@ -102,7 +103,7 @@ impl Tray for RaskladTray {
 
 pub struct TrayHandle {
     state: Arc<Mutex<TrayState>>,
-    handle: Option<ksni::blocking::Handle<RaskladTray>>,
+    notify_tx: Option<SyncSender<()>>,
 }
 
 impl TrayHandle {
@@ -119,7 +120,21 @@ impl TrayHandle {
                 None
             }
         };
-        Self { state, handle }
+        // Drive blocking D-Bus tray updates on a dedicated background thread so the agent's
+        // input loop NEVER stalls waiting on StatusNotifierWatcher / compositor tray D-Bus!
+        let notify_tx = handle.and_then(|h| {
+            let (ntx, nrx) = mpsc::sync_channel::<()>(1);
+            thread::Builder::new()
+                .name("rasklad-tray-upd".into())
+                .spawn(move || {
+                    while nrx.recv().is_ok() {
+                        h.update(|_| {});
+                    }
+                })
+                .ok()
+                .map(|_| ntx)
+        });
+        Self { state, notify_tx }
     }
 
     pub fn update(&self, paused: bool, layout: Layout, active_app: Option<String>) {
@@ -131,8 +146,8 @@ impl TrayHandle {
             s.layout = layout;
             s.active_app = active_app;
         }
-        if let Some(ref h) = self.handle {
-            h.update(|_| {});
+        if let Some(ref tx) = self.notify_tx {
+            let _ = tx.try_send(());
         }
     }
 }

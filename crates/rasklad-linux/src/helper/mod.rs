@@ -18,11 +18,15 @@ use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::RawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const LOGIND_STALE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 const PROXY_DEVICE_NAME: &str = "rasklad-virtual-keyboard";
 const HOLD_TIMEOUT: Duration = Duration::from_millis(250);
@@ -62,6 +66,45 @@ struct HoldPolicy {
     hold_enter: bool,
     hold_backspace_undo: bool,
     manual_key_code: Option<u16>,
+    hold_ctrl_shift_space: bool,
+}
+
+struct WakePipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -125,6 +168,60 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
 
     let uevent = UeventWatcher::open().ok();
     let logind = LogindMonitor::connect();
+    let session_pipe = Arc::new(WakePipe::new()?);
+    let shared_session: Arc<Mutex<Option<ActiveGraphicalSession>>> = Arc::new(Mutex::new(None));
+    let preferred_uid_atomic = Arc::new(AtomicU32::new(u32::MAX));
+    let start_epoch = Instant::now();
+    // Milliseconds since `start_epoch` of the last successful logind session poll; 0 = none yet.
+    // Fail-closed: if the background logind monitor ever fails to connect or stalls > 1.5 s,
+    // the hot loop revokes active keyboard grabs immediately!
+    let logind_heartbeat_ms = Arc::new(AtomicU64::new(0));
+
+    // Poll `systemd-logind` strictly off the hot input thread so D-Bus calls NEVER introduce
+    // keyboard latency (0 ms D-Bus overhead in the main evdev/uinput loop)!
+    {
+        let sess_bg = Arc::clone(&shared_session);
+        let uid_bg = Arc::clone(&preferred_uid_atomic);
+        let pipe_bg = Arc::clone(&session_pipe);
+        let hb_bg = Arc::clone(&logind_heartbeat_ms);
+        thread::Builder::new()
+            .name("rasklad-logind".into())
+            .spawn(move || {
+                let mut bg_logind = LogindMonitor::connect();
+                let mut prev: Option<ActiveGraphicalSession> = None;
+                let mut had_initial = false;
+                while !STOP_REQUESTED.load(Ordering::Acquire) {
+                    let raw_uid = uid_bg.load(Ordering::Acquire);
+                    let pref = (raw_uid != u32::MAX).then_some(raw_uid);
+                    let curr = bg_logind.query_active_session(pref);
+                    let mut was_revoked = false;
+                    if curr.is_some() {
+                        let ms = start_epoch.elapsed().as_millis().max(1) as u64;
+                        was_revoked = hb_bg.swap(ms, Ordering::AcqRel) == 0;
+                    } else {
+                        // Re-attempt connection next tick if bus dropped; do NOT refresh heartbeat!
+                        bg_logind = LogindMonitor::connect();
+                    }
+                    if !had_initial || was_revoked || curr != prev {
+                        had_initial = true;
+                        prev = curr.clone();
+                        if let Ok(mut guard) = sess_bg.lock() {
+                            *guard = curr;
+                        }
+                        let b: u8 = 1;
+                        unsafe {
+                            let _ = libc::write(pipe_bg.write_fd, (&b as *const u8).cast(), 1);
+                        }
+                    }
+                    for _ in 0..5 {
+                        if STOP_REQUESTED.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            })?;
+    }
 
     tracing::info!(
         socket = %sock_path.display(),
@@ -149,10 +246,10 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
         panic_bypass: false,
         session: None,
         client: None,
+        preferred_uid_atomic: Arc::clone(&preferred_uid_atomic),
     };
 
     let mut last_watchdog = Instant::now();
-    let mut last_session_poll = Instant::now() - Duration::from_secs(10);
     let mut last_deferred_retry = Instant::now();
     let mut devices_dirty = false;
 
@@ -165,21 +262,23 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
             last_watchdog = now;
         }
 
-        // 2. Refresh active local graphical session, seat, and fail-closed LockedHint.
-        if now.duration_since(last_session_poll) >= Duration::from_millis(250) {
-            let preferred_uid = state.client.as_ref().map(|c| c.uid);
-            let prev = state.session.clone();
-            let curr = logind.query_active_session(preferred_uid);
-            if prev != curr {
-                state.on_session_changed(curr);
+        // 2. Enforce fail-closed logind heartbeat freshness: if the background monitor stalls
+        // or loses D-Bus > 1.5 s, revoke all active keyboard grabs immediately!
+        if state.session.is_some() {
+            let now_ms = start_epoch.elapsed().as_millis() as u64;
+            let hb_ms = logind_heartbeat_ms.load(Ordering::Acquire);
+            if hb_ms == 0 || now_ms.saturating_sub(hb_ms) > LOGIND_STALE_TIMEOUT.as_millis() as u64
+            {
+                tracing::warn!("logind monitor heartbeat stale (>1.5s); revoking keyboard grabs");
+                logind_heartbeat_ms.store(0, Ordering::Release);
+                state.on_session_changed(None);
             }
-            last_session_poll = now;
         }
 
         // 3. Enforce hold watchdog (250 ms) so stalled agent NEVER freezes keyboard!
         state.check_hold_timeout(now);
 
-        // 4. Retry deferred grabs (keyboards that had a key held during prior scan) or hotplug rescans.
+        // 3. Retry deferred grabs (keyboards that had a key held during prior scan) or hotplug rescans.
         if !state.deferred_grab_paths.is_empty()
             && now.duration_since(last_deferred_retry) >= Duration::from_millis(150)
         {
@@ -193,10 +292,13 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
             }
         }
 
-        // 5. Build pollfd table.
-        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(16);
+        // 4. Build pollfd table.
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(18);
         let listener_idx = pfds.len();
         pfds.push(poll_in(listener.as_raw_fd()));
+
+        let session_wake_idx = pfds.len();
+        pfds.push(poll_in(session_pipe.read_fd));
 
         let client_idx = state.client.as_ref().map(|c| {
             let idx = pfds.len();
@@ -225,7 +327,7 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
         }
         let ptr_end = pfds.len();
 
-        let poll_ms = if state.active_hold.is_some() { 10 } else { 25 };
+        let poll_ms = if state.active_hold.is_some() { 10 } else { 50 };
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -235,10 +337,20 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
             return Err(err);
         }
 
+        // Background logind session/lock state updates (0 ms D-Bus in hot loop).
+        if (pfds[session_wake_idx].revents & libc::POLLIN) != 0 {
+            session_pipe.drain();
+            if let Ok(guard) = shared_session.lock() {
+                if *guard != state.session {
+                    state.on_session_changed(guard.clone());
+                }
+            }
+        }
+
         // Accept new authenticated agent connections.
         if (pfds[listener_idx].revents & libc::POLLIN) != 0 {
             while let Ok((stream, _)) = listener.accept() {
-                state.handle_new_client(stream, &logind);
+                state.handle_new_client(stream, &logind, &logind_heartbeat_ms, start_epoch);
             }
         }
 
@@ -294,6 +406,8 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
     }
 
     sd_notify::notify_stopping();
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    // Release physical keyboards IMMEDIATELY before process teardown (never block on D-Bus!).
     state.release_all_devices();
     let _ = fs::remove_file(sock_path);
     tracing::info!("rasklad-helper stopped cleanly");
@@ -316,6 +430,7 @@ struct HelperState {
     panic_bypass: bool,
     session: Option<ActiveGraphicalSession>,
     client: Option<ClientConn>,
+    preferred_uid_atomic: Arc<AtomicU32>,
 }
 
 impl HelperState {
@@ -383,7 +498,19 @@ impl HelperState {
         self.send_event(&HelperEvent::SessionState { active, locked });
     }
 
-    fn handle_new_client(&mut self, stream: UnixStream, logind: &LogindMonitor) {
+    fn handle_new_client(
+        &mut self,
+        stream: UnixStream,
+        logind: &LogindMonitor,
+        logind_heartbeat_ms: &AtomicU64,
+        start_epoch: Instant,
+    ) {
+        // Reject duplicate connections BEFORE making any D-Bus call so an already-active keyboard
+        // loop can NEVER be stalled by spurious connections to helper.sock!
+        if self.client.is_some() {
+            tracing::warn!("rejecting duplicate helper client");
+            return;
+        }
         let Ok(cred) = peer_credentials(&stream) else {
             return;
         };
@@ -405,13 +532,11 @@ impl HelperState {
             );
             return;
         }
-        if self.client.is_some() {
-            tracing::warn!(pid = cred.pid, "rejecting duplicate helper client");
-            return;
-        }
         if stream.set_nonblocking(true).is_err() {
             return;
         }
+        let ms = start_epoch.elapsed().as_millis().max(1) as u64;
+        logind_heartbeat_ms.store(ms, Ordering::Release);
         tracing::info!(
             uid = cred.uid,
             pid = cred.pid,
@@ -420,6 +545,7 @@ impl HelperState {
         );
         self.session = Some(sess);
         self.panic_bypass = false;
+        self.preferred_uid_atomic.store(cred.uid, Ordering::Release);
         self.client = Some(ClientConn {
             stream,
             reader: FrameReader::new(),
@@ -435,6 +561,7 @@ impl HelperState {
     fn disconnect_client(&mut self) {
         self.abort_hold_passthrough(true);
         self.client = None;
+        self.preferred_uid_atomic.store(u32::MAX, Ordering::Release);
         self.policy = HoldPolicy::default();
         self.release_all_devices();
         tracing::info!("agent disconnected; released all grabbed input devices");
@@ -489,6 +616,7 @@ impl HelperState {
                 hold_enter,
                 hold_backspace_undo,
                 manual_key_code,
+                hold_ctrl_shift_space,
             } => {
                 self.policy = HoldPolicy {
                     active,
@@ -496,6 +624,7 @@ impl HelperState {
                     hold_enter,
                     hold_backspace_undo,
                     manual_key_code,
+                    hold_ctrl_shift_space,
                 };
             }
             AgentCommand::ReleasePass {
@@ -707,8 +836,12 @@ impl HelperState {
                     trigger = hold.trigger_code,
                     "agent hold watchdog (250ms) expired; flushing safely"
                 );
-                // If Enter timed out without confirmation, drop Enter rather than risking a wrong-window send!
-                let emit_trigger = hold.trigger_code != KEY_ENTER;
+                // Never emit a timed-out Enter or Ctrl-chord hotkey (e.g. Ctrl+Shift+Space) into an app!
+                let is_ctrl_chord = hold
+                    .mods_at_start
+                    .iter()
+                    .any(|&c| c == KEY_LEFTCTRL || c == KEY_RIGHTCTRL);
+                let emit_trigger = hold.trigger_code != KEY_ENTER && !is_ctrl_chord;
                 self.abort_hold_passthrough(emit_trigger);
             }
         }
@@ -908,15 +1041,22 @@ impl HelperState {
 
         let (shift, ctrl, alt, meta) = self.current_mods();
 
+        let ctrl_shift_space = code == KEY_SPACE
+            && self.policy.hold_ctrl_shift_space
+            && ctrl
+            && shift
+            && !alt
+            && !meta;
         let should_hold = value == 1
             && self.policy.active
-            && !ctrl
-            && !alt
-            && !meta
-            && ((code == KEY_SPACE && self.policy.hold_space)
-                || (code == KEY_ENTER && self.policy.hold_enter && !shift)
-                || (code == KEY_BACKSPACE && self.policy.hold_backspace_undo && !shift)
-                || self.policy.manual_key_code == Some(code));
+            && (ctrl_shift_space
+                || (!ctrl
+                    && !alt
+                    && !meta
+                    && ((code == KEY_SPACE && self.policy.hold_space)
+                        || (code == KEY_ENTER && self.policy.hold_enter && !shift)
+                        || (code == KEY_BACKSPACE && self.policy.hold_backspace_undo && !shift)
+                        || self.policy.manual_key_code == Some(code))));
 
         if should_hold {
             let hold_id = self.next_hold_id;

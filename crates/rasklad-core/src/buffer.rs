@@ -655,6 +655,7 @@ mod tests {
     fn rollback_unconfirmed_undo_preserves_counter_and_reverts_ignore_learning() {
         let cfg = RaskladConfig {
             strict_password_guard: false,
+            auto_learn_on_undo: true,
             ..Default::default()
         };
         let mut engine = Engine::new(cfg, Layout::En, false);

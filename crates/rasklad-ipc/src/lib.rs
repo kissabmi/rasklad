@@ -111,6 +111,8 @@ pub enum AgentCommand {
         hold_enter: bool,
         hold_backspace_undo: bool,
         manual_key_code: Option<u16>,
+        #[serde(default)]
+        hold_ctrl_shift_space: bool,
     },
     /// Release a currently held trigger (`hold_id`), optionally emitting it plus queued keys.
     ReleasePass { hold_id: u64, emit_trigger: bool },

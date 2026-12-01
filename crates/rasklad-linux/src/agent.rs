@@ -16,12 +16,73 @@ use rasklad_ipc::{
 };
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static SELECTION_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn spawn_convert_selection_async() {
+    if SELECTION_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if thread::Builder::new()
+        .name("rasklad-sel".into())
+        .spawn(|| {
+            let _ = crate::selection::convert_primary_selection_to_clipboard();
+            SELECTION_BUSY.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        SELECTION_BUSY.store(false, Ordering::Release);
+    }
+}
+
+struct AgentWakePipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl AgentWakePipe {
+    fn new() -> Result<Self, String> {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(format!("pipe2 failed: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for AgentWakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
 
 pub struct AgentOptions {
     pub no_tray: bool,
@@ -64,8 +125,14 @@ pub fn run_agent(opts: AgentOptions) -> Result<(), String> {
         layout_source_id: None,
     }));
 
+    let wake_pipe = Arc::new(AgentWakePipe::new()?);
+
     // Bind private control socket (refusing to clobber an already running agent!).
-    spawn_control_server(Arc::clone(&status_shared), ctrl_tx.clone())?;
+    spawn_control_server(
+        Arc::clone(&status_shared),
+        ctrl_tx.clone(),
+        Arc::clone(&wake_pipe),
+    )?;
 
     let tray = if show_tray {
         Some(TrayHandle::spawn(
@@ -103,6 +170,7 @@ pub fn run_agent(opts: AgentOptions) -> Result<(), String> {
         &helper_sock,
         status_shared,
         ctrl_rx,
+        &wake_pipe,
         tray.as_ref(),
     )
 }
@@ -113,6 +181,7 @@ fn run_helper_backed_loop(
     helper_sock: &str,
     status_shared: Arc<Mutex<AgentStatus>>,
     ctrl_rx: Receiver<ControlRequest>,
+    wake_pipe: &AgentWakePipe,
     tray: Option<&TrayHandle>,
 ) -> Result<(), String> {
     let caps = backend.capabilities();
@@ -127,8 +196,8 @@ fn run_helper_backed_loop(
     let mut helper_stream: Option<UnixStream> = None;
     let mut helper_reader = FrameReader::new();
     let mut last_reconnect = Instant::now() - Duration::from_secs(10);
-    let mut last_backend_poll = Instant::now();
-    let mut last_policy_sent = (false, false, false, false, None::<u16>);
+    let mut last_backend_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_policy_sent = (false, false, false, false, None::<u16>, false);
     let mut undo_armed = false;
     let mut pending_replace: Option<PendingReplace> = None;
 
@@ -161,7 +230,7 @@ fn run_helper_backed_loop(
                     let _ = send_helper_cmd(&mut s, &AgentCommand::RequestStatus);
                     helper_stream = Some(s);
                     helper_reader = FrameReader::new();
-                    last_policy_sent = (false, false, false, false, None);
+                    last_policy_sent = (false, false, false, false, None, false);
                 }
                 Err(e) => {
                     tracing::debug!(socket = helper_sock, err = %e, "waiting for rasklad-helper");
@@ -206,15 +275,17 @@ fn run_helper_backed_loop(
                     }
                 }
                 ControlRequest::ConvertSelection => {
-                    let _ = crate::selection::convert_primary_selection_to_clipboard();
+                    spawn_convert_selection_async();
                 }
                 ControlRequest::Shutdown => return Ok(()),
                 ControlRequest::GetStatus => {}
             }
         }
 
-        // 3. Drain compositor layout/focus events and AT-SPI2 field state.
-        if last_backend_poll.elapsed() >= Duration::from_millis(25) {
+        // 3. Drain compositor layout/focus events immediately when signaled (or every 25 ms
+        // for polling-only backends) and sync AT-SPI2 field state / async tray / status.
+        let backend_has_fd = backend.event_fd().is_some();
+        if backend_has_fd || last_backend_poll.elapsed() >= Duration::from_millis(25) {
             for ev in backend.poll_events() {
                 match ev {
                     BackendEvent::LayoutChanged(l) => engine.set_layout(l, true),
@@ -268,6 +339,7 @@ fn run_helper_backed_loop(
                     hold_enter: desired_policy.2,
                     hold_backspace_undo: desired_policy.3,
                     manual_key_code: desired_policy.4,
+                    hold_ctrl_shift_space: desired_policy.5,
                 };
                 if send_helper_cmd(stream, &cmd).is_ok() {
                     last_policy_sent = desired_policy;
@@ -301,6 +373,10 @@ fn run_helper_backed_loop(
             match ev {
                 HelperEvent::Status(HelperStatus { proxy_name: pn, .. }) => {
                     proxy_name = Some(pn);
+                    // Sync Engine layout directly against our newly registered proxy keyboard!
+                    if let Some(l) = backend.current_layout() {
+                        engine.set_layout(l, false);
+                    }
                 }
                 HelperEvent::ReplaceResult { hold_id, applied } => {
                     if let Some(pr) = pending_replace.take() {
@@ -347,6 +423,8 @@ fn run_helper_backed_loop(
                     capslock,
                 } => {
                     if value == 2 {
+                        // Do NOT mutate buffer on key-repeat `value == 2`: compositor repeat rate
+                        // may diverge from physical evdev repeat rate, risking off-by-N Backspace!
                         engine.clear_all_buffers();
                         undo_armed = false;
                         continue;
@@ -368,7 +446,7 @@ fn run_helper_backed_loop(
                     };
 
                     if let Some(hid) = hold_id {
-                        let (cmd, next_pending) = execute_held_action(
+                        let (cmd, next_pending, run_convert_sel) = execute_held_action(
                             hid,
                             key,
                             layout_before,
@@ -380,19 +458,100 @@ fn run_helper_backed_loop(
                             &mut undo_armed,
                         );
                         pending_replace = next_pending;
+                        let mut sent_ok = false;
                         if let Some(ref mut stream) = helper_stream {
-                            if send_helper_cmd(stream, &cmd).is_err() {
+                            if send_helper_cmd(stream, &cmd).is_ok() {
+                                sent_ok = true;
+                            } else {
                                 helper_stream = None;
                             }
                         }
-                    } else if matches!(action, EngineAction::ConvertSelection) {
-                        let _ = crate::selection::convert_primary_selection_to_clipboard();
+                        // Run clipboard selection conversion ONLY after helper accepted ReleasePass,
+                        // and off the main loop so subsequent hotkeys never hit the 250 ms watchdog!
+                        if run_convert_sel && sent_ok {
+                            spawn_convert_selection_async();
+                        }
+                    } else {
+                        match action {
+                            EngineAction::Pass => {}
+                            EngineAction::ConvertSelection => {
+                                spawn_convert_selection_async();
+                            }
+                            EngineAction::Replace(_) => {
+                                engine.rollback_unconfirmed_replacement(layout_before);
+                                undo_armed = false;
+                            }
+                            EngineAction::Undo(_) => {
+                                engine.rollback_unconfirmed_undo(layout_before, false);
+                                undo_armed = false;
+                            }
+                        }
                     }
                 }
             }
         }
 
-        thread::sleep(Duration::from_millis(2));
+        // 5b. Immediately push any HoldPolicy change triggered by events above (e.g. `ReplaceResult`
+        // arming `hold_backspace_undo`) BEFORE sleeping in `poll()` so immediate Backspace never races!
+        let can_hold_enter_after = can_auto && active_window_id.is_some();
+        let policy_after = compute_hold_policy(&engine, can_auto, can_hold_enter_after, undo_armed);
+        if policy_after != last_policy_sent {
+            if let Some(ref mut stream) = helper_stream {
+                let cmd = AgentCommand::SetHoldPolicy {
+                    active: policy_after.0,
+                    hold_space: policy_after.1,
+                    hold_enter: policy_after.2,
+                    hold_backspace_undo: policy_after.3,
+                    manual_key_code: policy_after.4,
+                    hold_ctrl_shift_space: policy_after.5,
+                };
+                if send_helper_cmd(stream, &cmd).is_ok() {
+                    last_policy_sent = policy_after;
+                } else {
+                    helper_stream = None;
+                }
+            }
+        }
+
+        // Event-driven `poll()` wakeup (<0.1 ms latency on keystrokes, Hyprland events, and CLI!)
+        let mut pfds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 3];
+        let mut nfds = 0usize;
+        pfds[nfds] = libc::pollfd {
+            fd: wake_pipe.read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wake_idx = nfds;
+        nfds += 1;
+        if let Some(ref stream) = helper_stream {
+            pfds[nfds] = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if let Some(ev_fd) = backend.event_fd() {
+            pfds[nfds] = libc::pollfd {
+                fd: ev_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        let poll_timeout_ms = if helper_stream.is_some() && backend.event_fd().is_some() {
+            50
+        } else {
+            25
+        };
+        let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, poll_timeout_ms) };
+        if (pfds[wake_idx].revents & libc::POLLIN) != 0 {
+            wake_pipe.drain();
+        }
     }
 }
 
@@ -407,7 +566,7 @@ fn execute_held_action(
     proxy_name: Option<&str>,
     expected_window_id: &Option<String>,
     undo_armed: &mut bool,
-) -> (AgentCommand, Option<PendingReplace>) {
+) -> (AgentCommand, Option<PendingReplace>, bool) {
     // Helper closure: verify window focus has NOT changed since trigger!
     let focus_still_matches = |backend: &mut dyn DesktopBackend| -> bool {
         let Some(expected) = expected_window_id.as_ref() else {
@@ -421,7 +580,7 @@ fn execute_held_action(
             *undo_armed = false;
             // Even on Pass: if focus already changed while Enter was held, NEVER emit delayed Enter into new window!
             if trigger_key == PhysicalKey::Enter && !focus_still_matches(backend) {
-                return (AgentCommand::AbortDropTrigger { hold_id }, None);
+                return (AgentCommand::AbortDropTrigger { hold_id }, None, false);
             }
             (
                 AgentCommand::ReleasePass {
@@ -429,17 +588,18 @@ fn execute_held_action(
                     emit_trigger: true,
                 },
                 None,
+                false,
             )
         }
         EngineAction::ConvertSelection => {
             *undo_armed = false;
-            let _ = crate::selection::convert_primary_selection_to_clipboard();
             (
                 AgentCommand::ReleasePass {
                     hold_id,
                     emit_trigger: false,
                 },
                 None,
+                true,
             )
         }
         EngineAction::Replace(plan) => {
@@ -454,6 +614,7 @@ fn execute_held_action(
                             emit_trigger: !plan.is_manual && trigger_key != PhysicalKey::Enter,
                         },
                         None,
+                        false,
                     );
                 }
                 match backend.set_layout(plan.target_layout, proxy_name) {
@@ -462,7 +623,7 @@ fn execute_held_action(
                         engine.rollback_unconfirmed_replacement(layout_before);
                         *undo_armed = false;
                         if trigger_key == PhysicalKey::Enter && !focus_still_matches(backend) {
-                            return (AgentCommand::AbortDropTrigger { hold_id }, None);
+                            return (AgentCommand::AbortDropTrigger { hold_id }, None, false);
                         }
                         return (
                             AgentCommand::ReleasePass {
@@ -470,6 +631,7 @@ fn execute_held_action(
                                 emit_trigger: !plan.is_manual,
                             },
                             None,
+                            false,
                         );
                     }
                 }
@@ -477,9 +639,12 @@ fn execute_held_action(
 
             // Re-verify focus BEFORE emitting first Backspace or delayed Enter!
             if !focus_still_matches(backend) {
+                if plan.switch_layout {
+                    let _ = backend.set_layout(layout_before, proxy_name);
+                }
                 engine.rollback_unconfirmed_replacement(layout_before);
                 *undo_armed = false;
-                return (AgentCommand::AbortDropTrigger { hold_id }, None);
+                return (AgentCommand::AbortDropTrigger { hold_id }, None, false);
             }
 
             let replay: Vec<ReplayStroke> = plan
@@ -509,14 +674,25 @@ fn execute_held_action(
                     toggle_capslock: plan.toggle_capslock,
                 },
                 Some(pending),
+                false,
             )
         }
         EngineAction::Undo(plan) => {
             *undo_armed = false;
             if !focus_still_matches(backend) {
-                return (AgentCommand::AbortDropTrigger { hold_id }, None);
+                engine.rollback_unconfirmed_undo(layout_before, false);
+                return (AgentCommand::AbortDropTrigger { hold_id }, None, false);
             }
-            let _ = backend.set_layout(plan.target_layout, proxy_name);
+            if !matches!(backend.set_layout(plan.target_layout, proxy_name), Ok(true)) {
+                engine.rollback_unconfirmed_undo(layout_before, false);
+                return (AgentCommand::AbortDropTrigger { hold_id }, None, false);
+            }
+            // Re-verify focus AFTER `set_layout` before sending any Backspace into the window!
+            if !focus_still_matches(backend) {
+                let _ = backend.set_layout(layout_before, proxy_name);
+                engine.rollback_unconfirmed_undo(layout_before, false);
+                return (AgentCommand::AbortDropTrigger { hold_id }, None, false);
+            }
             let replay: Vec<ReplayStroke> = plan
                 .restore_strokes
                 .iter()
@@ -543,6 +719,7 @@ fn execute_held_action(
                     toggle_capslock: plan.toggle_capslock,
                 },
                 None,
+                false,
             )
         }
     }
@@ -553,13 +730,13 @@ fn compute_hold_policy(
     can_auto: bool,
     can_hold_enter: bool,
     undo_armed: bool,
-) -> (bool, bool, bool, bool, Option<u16>) {
+) -> (bool, bool, bool, bool, Option<u16>, bool) {
     if engine.is_paused()
         || engine.profile() == AppProfile::Disabled
         || engine.field_state() == FieldState::Password
         || (engine.config().strict_password_guard && engine.field_state() == FieldState::Unknown)
     {
-        return (false, false, false, false, None);
+        return (false, false, false, false, None, false);
     }
     let cfg = engine.config();
     let hold_space = can_auto
@@ -576,12 +753,18 @@ fn compute_hold_policy(
         "pause" => Some(119),
         _ => None,
     };
+    let hold_ctrl_shift_space = cfg.manual_hotkey == "ctrl_shift_space";
     (
-        hold_space || hold_enter || hold_backspace_undo || manual_key.is_some(),
+        hold_space
+            || hold_enter
+            || hold_backspace_undo
+            || manual_key.is_some()
+            || hold_ctrl_shift_space,
         hold_space,
         hold_enter,
         hold_backspace_undo,
         manual_key,
+        hold_ctrl_shift_space,
     )
 }
 
@@ -653,6 +836,7 @@ fn update_status(
 fn spawn_control_server(
     status: Arc<Mutex<AgentStatus>>,
     tx: Sender<ControlRequest>,
+    wake_pipe: Arc<AgentWakePipe>,
 ) -> Result<(), String> {
     let sock_path = agent_control_socket_path();
     let my_uid = unsafe { libc::geteuid() };
@@ -712,6 +896,11 @@ fn spawn_control_server(
                         other => {
                             let msg = format!("queued {other:?}");
                             let _ = tx.send(other);
+                            let b: u8 = 1;
+                            unsafe {
+                                let _ =
+                                    libc::write(wake_pipe.write_fd, (&b as *const u8).cast(), 1);
+                            }
                             ControlResponse::Ok { message: msg }
                         }
                     };

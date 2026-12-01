@@ -546,8 +546,12 @@ fn engine_regressions_and_state_machine() {
         EngineAction::Replace(_)
     ));
 
-    // 6. Cross-session Undo persistence works via `seed_prior_undo_words`!
-    let mut e1 = Engine::new(RaskladConfig::default(), Layout::En, true);
+    // 6. Cross-session Undo persistence works via `seed_prior_undo_words` when opt-in `auto_learn_on_undo = true`!
+    let learn_cfg = RaskladConfig {
+        auto_learn_on_undo: true,
+        ..Default::default()
+    };
+    let mut e1 = Engine::new(learn_cfg.clone(), Layout::En, true);
     e1.set_focus(Some("firefox"), FieldState::EditableNormal);
     for s in encode_text_as_strokes("ghbdtn", Layout::En) {
         e1.on_key_down(s.key, mods, now);
@@ -563,7 +567,7 @@ fn engine_regressions_and_state_machine() {
     let carried = e1.undo_once_words();
     assert_eq!(carried, vec!["ghbdtn".to_string()]);
 
-    let mut e2 = Engine::new(RaskladConfig::default(), Layout::En, true);
+    let mut e2 = Engine::new(learn_cfg, Layout::En, true);
     e2.seed_prior_undo_words(carried);
     e2.set_focus(Some("firefox"), FieldState::EditableNormal);
     for s in encode_text_as_strokes("ghbdtn", Layout::En) {

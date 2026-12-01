@@ -8,6 +8,7 @@ pub mod sway;
 pub mod x11;
 
 use rasklad_core::Layout;
+use std::os::unix::io::RawFd;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendCaps {
@@ -41,6 +42,10 @@ pub trait DesktopBackend: Send {
     fn active_window(&mut self) -> Option<WindowInfo>;
     /// Non-blocking drain of compositor/X11 layout and focus events.
     fn poll_events(&mut self) -> Vec<BackendEvent>;
+    /// Optional non-blocking event socket fd for zero-latency `poll()` wakeup in the agent loop.
+    fn event_fd(&self) -> Option<RawFd> {
+        None
+    }
 }
 
 /// Identify EN/RU layout indices from XKB layout names or short codes (handles both `us,ru` and `ru,us`!).
