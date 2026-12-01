@@ -4,6 +4,7 @@ members = [
     "crates/rasklad-core",
     "crates/rasklad-ipc",
     "crates/rasklad-linux",
+    "crates/rasklad-windows",
     "crates/rasklad-cli",
     "tools/model-compiler",
 ]

@@ -192,14 +192,23 @@ fn run_helper_backed_loop(
                             cfg.disabled_apps.push(app.clone());
                             let _ = cfg.save(&RaskladConfig::default_path());
                         }
-                        engine.set_focus(Some(app), FieldState::Unknown);
+                        engine.update_config(cfg, Some(app));
+                        undo_armed = false;
+                    }
+                }
+                ControlRequest::ReloadConfig => {
+                    if let Ok(new_cfg) =
+                        RaskladConfig::load_or_default(&RaskladConfig::default_path())
+                    {
+                        engine.update_config(new_cfg, active_app.as_deref());
+                        undo_armed = false;
                     }
                 }
                 ControlRequest::ConvertSelection => {
                     let _ = crate::selection::convert_primary_selection_to_clipboard();
                 }
                 ControlRequest::Shutdown => return Ok(()),
-                ControlRequest::GetStatus | ControlRequest::ReloadConfig => {}
+                ControlRequest::GetStatus => {}
             }
         }
 

@@ -112,6 +112,16 @@ impl Engine {
         &self.config
     }
 
+    /// Hot-reload live configuration (e.g. after `IgnoreActiveApp` or `ReloadConfig`).
+    pub fn update_config(&mut self, config: RaskladConfig, current_app: Option<&str>) {
+        self.persistent_ignore = config.ignore_set();
+        self.profile = config.profile_for_app(current_app);
+        self.config = config;
+        if self.is_paused() || self.profile == AppProfile::Disabled {
+            self.clear_all_buffers();
+        }
+    }
+
     pub fn layout(&self) -> Layout {
         self.layout
     }

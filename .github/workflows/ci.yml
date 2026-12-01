@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests & accuracy benchmark (release)
+        run: cargo test --workspace --release
+
+      - name: Build release binary
+        run: cargo build --release -p rasklad
+
+      - name: Smoke check CLI & dynamic dependencies
+        run: |
+          ./target/release/rasklad --version
+          ./target/release/rasklad doctor --test ghbdtn
+          ./target/release/rasklad doctor --test "руддщ"
+          ldd ./target/release/rasklad
+          ls -lh ./target/release/rasklad
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rasklad-linux-x86_64
+          path: target/release/rasklad
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86_64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests & accuracy benchmark (release)
+        run: cargo test --workspace --release
+
+      - name: Build release binary
+        run: cargo build --release -p rasklad
+
+      - name: Smoke check CLI
+        shell: pwsh
+        run: |
+          .\target\release\rasklad.exe --version
+          .\target\release\rasklad.exe doctor
+          .\target\release\rasklad.exe doctor --test ghbdtn
+          .\target\release\rasklad.exe doctor --test "руддщ"
+          Get-Item .\target\release\rasklad.exe | Select-Object Name, Length
+
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rasklad-windows-x86_64
+          path: target/release/rasklad.exe
+          if-no-files-found: error

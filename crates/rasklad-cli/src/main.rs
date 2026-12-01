@@ -67,6 +67,10 @@ enum Commands {
     Resume,
     /// Toggle paused state
     Toggle,
+    /// Reload config.toml in the running agent
+    Reload,
+    /// Cleanly stop the running agent
+    Stop,
     /// Ignore a word from auto-conversion (session by default, or --forever in config.toml)
     Ignore {
         word: String,
@@ -120,10 +124,17 @@ fn run(cli: Cli) -> Result<(), String> {
                     helper_socket,
                 })
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
+            {
+                let _ = helper_socket;
+                rasklad_windows::agent::run_agent(rasklad_windows::agent::WinAgentOptions {
+                    no_tray,
+                })
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             {
                 let _ = (no_tray, helper_socket);
-                Err("agent for this platform will be enabled in Stage 3".into())
+                Err("unsupported operating system".into())
             }
         }
         #[cfg(target_os = "linux")]
@@ -137,6 +148,8 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Pause => send_simple(ControlRequest::SetPaused { paused: true }),
         Commands::Resume => send_simple(ControlRequest::SetPaused { paused: false }),
         Commands::Toggle => send_simple(ControlRequest::TogglePaused),
+        Commands::Reload => send_simple(ControlRequest::ReloadConfig),
+        Commands::Stop => send_simple(ControlRequest::Shutdown),
         Commands::Ignore { word, forever } => {
             if forever {
                 let path = RaskladConfig::default_path();
@@ -166,9 +179,25 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 Ok(())
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
             {
-                Err("selection conversion for this platform is in Stage 3".into())
+                if let Ok(resp) = send_control(&ControlRequest::ConvertSelection) {
+                    match resp {
+                        ControlResponse::Ok { message } => {
+                            println!("{message}");
+                            return Ok(());
+                        }
+                        ControlResponse::Error { message } => return Err(message),
+                        ControlResponse::Status(_) => return Ok(()),
+                    }
+                }
+                let converted = rasklad_windows::selection::convert_selected_text()?;
+                println!("converted ({} chars)", converted.chars().count());
+                Ok(())
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                Err("unsupported operating system".into())
             }
         }
         #[cfg(target_os = "linux")]
@@ -181,10 +210,14 @@ fn send_control(req: &ControlRequest) -> Result<ControlResponse, String> {
     {
         rasklad_linux::agent::send_control_request(req)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        rasklad_windows::control::send_control_request(req)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = req;
-        Err("IPC control client not implemented for this OS yet".into())
+        Err("unsupported operating system".into())
     }
 }
 
@@ -385,6 +418,11 @@ fn cmd_doctor(test_word: Option<String>) -> Result<(), String> {
         } else {
             println!("agent:   not running");
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        rasklad_windows::agent::print_windows_diagnostics();
     }
 
     Ok(())
