@@ -134,7 +134,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     no_tray,
                 })
             }
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            #[cfg(target_os = "macos")]
+            {
+                let _ = helper_socket;
+                rasklad_macos::agent::run_agent(rasklad_macos::agent::MacAgentOptions { no_tray })
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
             {
                 let _ = (no_tray, helper_socket);
                 Err("unsupported operating system".into())
@@ -198,7 +203,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("converted ({} chars)", converted.chars().count());
                 Ok(())
             }
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            #[cfg(target_os = "macos")]
+            {
+                match send_control(&ControlRequest::ConvertSelection) {
+                    Ok(ControlResponse::Ok { message }) => {
+                        println!("{message}");
+                        Ok(())
+                    }
+                    Ok(ControlResponse::Error { message }) => Err(message),
+                    Ok(ControlResponse::Status(_)) => Ok(()),
+                    Err(e) => Err(format!(
+                        "convert-selection on macOS runs through the running agent ({e})"
+                    )),
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
             {
                 Err("unsupported operating system".into())
             }
@@ -217,7 +236,11 @@ fn send_control(req: &ControlRequest) -> Result<ControlResponse, String> {
     {
         rasklad_windows::control::send_control_request(req)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        rasklad_macos::control::send_control_request(req)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = req;
         Err("unsupported operating system".into())
@@ -426,6 +449,11 @@ fn cmd_doctor(test_word: Option<String>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         rasklad_windows::agent::print_windows_diagnostics();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        rasklad_macos::agent::print_macos_diagnostics();
     }
 
     Ok(())

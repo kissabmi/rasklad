@@ -26,6 +26,9 @@ rasklad-linux = { path = "../rasklad-linux" }
 [target.'cfg(target_os = "windows")'.dependencies]
 rasklad-windows = { path = "../rasklad-windows" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rasklad-macos = { path = "../rasklad-macos" }
+
 [package.metadata.deb]
 maintainer = "kissabmi <kissabmi@users.noreply.github.com>"
 copyright = "2026, kissabmi (MIT code; CC BY-SA 4.0 frequency data)"

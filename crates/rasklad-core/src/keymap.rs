@@ -1,11 +1,23 @@
 use serde::{Deserialize, Serialize};
 
-/// Supported keyboard layouts in v1 (`US QWERTY <-> RU ЙЦУКЕН`).
+/// Supported keyboard layouts (`US QWERTY <-> RU ЙЦУКЕН`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
     En,
     Ru,
+}
+
+/// Russian physical keyboard layout variant.
+/// - `RussianPc`: standard PC ЙЦУКЕН used by Linux, Windows, and macOS `com.apple.keylayout.RussianWin`.
+/// - `RussianApple`: Apple Russian (`com.apple.keylayout.Russian`) where `Backslash` = `ё`/`Ё`,
+///   `Grave` = `]`/`[`, `Shift+6` = `,`, `Shift+7` = `.`, and `Slash` = `/`/`?`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuVariant {
+    #[default]
+    RussianPc,
+    RussianApple,
 }
 
 impl Layout {
@@ -319,8 +331,166 @@ impl PhysicalKey {
         })
     }
 
-    /// Returns `(unshifted, shifted, affected_by_capslock)` in RU ЙЦУКЕН.
+    /// Convert macOS Carbon `Events.h` ANSI virtual keycode (`CGKeyCode`) to `PhysicalKey`.
+    /// Preserves ISO Section (`0x0A`) and JIS keys (`0x5D/0x5E/0x5F/0x66/0x68`) as `Other(code)`
+    /// rather than blindly swapping `0x0A <-> 0x32`.
+    pub const fn from_macos_keycode(code: u16) -> Self {
+        match code {
+            0x32 => Self::Grave,
+            0x12 => Self::Digit1,
+            0x13 => Self::Digit2,
+            0x14 => Self::Digit3,
+            0x15 => Self::Digit4,
+            0x17 => Self::Digit5,
+            0x16 => Self::Digit6,
+            0x1A => Self::Digit7,
+            0x1C => Self::Digit8,
+            0x19 => Self::Digit9,
+            0x1D => Self::Digit0,
+            0x1B => Self::Minus,
+            0x18 => Self::Equal,
+            0x0C => Self::Q,
+            0x0D => Self::W,
+            0x0E => Self::E,
+            0x0F => Self::R,
+            0x11 => Self::T,
+            0x10 => Self::Y,
+            0x20 => Self::U,
+            0x22 => Self::I,
+            0x1F => Self::O,
+            0x23 => Self::P,
+            0x21 => Self::LeftBrace,
+            0x1E => Self::RightBrace,
+            0x2A => Self::Backslash,
+            0x00 => Self::A,
+            0x01 => Self::S,
+            0x02 => Self::D,
+            0x03 => Self::F,
+            0x05 => Self::G,
+            0x04 => Self::H,
+            0x26 => Self::J,
+            0x28 => Self::K,
+            0x25 => Self::L,
+            0x29 => Self::Semicolon,
+            0x27 => Self::Apostrophe,
+            0x06 => Self::Z,
+            0x07 => Self::X,
+            0x08 => Self::C,
+            0x09 => Self::V,
+            0x0B => Self::B,
+            0x2D => Self::N,
+            0x2E => Self::M,
+            0x2B => Self::Comma,
+            0x2F => Self::Dot,
+            0x2C => Self::Slash,
+            0x24 => Self::Enter,
+            0x30 => Self::Tab,
+            0x31 => Self::Space,
+            0x33 => Self::Backspace,
+            0x35 => Self::Escape,
+            0x38 => Self::LeftShift,
+            0x3C => Self::RightShift,
+            0x3B => Self::LeftCtrl,
+            0x3E => Self::RightCtrl,
+            0x3A => Self::LeftAlt,
+            0x3D => Self::RightAlt,
+            0x37 => Self::LeftMeta,
+            0x36 => Self::RightMeta,
+            0x39 => Self::CapsLock,
+            0x73 | 0x74 | 0x75 | 0x77 | 0x79 | 0x7B..=0x7E => Self::Navigation,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Convert `PhysicalKey` back to macOS Carbon `Events.h` ANSI virtual keycode.
+    pub const fn to_macos_keycode(self) -> Option<u16> {
+        match self {
+            Self::Grave => Some(0x32),
+            Self::Digit1 => Some(0x12),
+            Self::Digit2 => Some(0x13),
+            Self::Digit3 => Some(0x14),
+            Self::Digit4 => Some(0x15),
+            Self::Digit5 => Some(0x17),
+            Self::Digit6 => Some(0x16),
+            Self::Digit7 => Some(0x1A),
+            Self::Digit8 => Some(0x1C),
+            Self::Digit9 => Some(0x19),
+            Self::Digit0 => Some(0x1D),
+            Self::Minus => Some(0x1B),
+            Self::Equal => Some(0x18),
+            Self::Q => Some(0x0C),
+            Self::W => Some(0x0D),
+            Self::E => Some(0x0E),
+            Self::R => Some(0x0F),
+            Self::T => Some(0x11),
+            Self::Y => Some(0x10),
+            Self::U => Some(0x20),
+            Self::I => Some(0x22),
+            Self::O => Some(0x1F),
+            Self::P => Some(0x23),
+            Self::LeftBrace => Some(0x21),
+            Self::RightBrace => Some(0x1E),
+            Self::Backslash => Some(0x2A),
+            Self::A => Some(0x00),
+            Self::S => Some(0x01),
+            Self::D => Some(0x02),
+            Self::F => Some(0x03),
+            Self::G => Some(0x05),
+            Self::H => Some(0x04),
+            Self::J => Some(0x26),
+            Self::K => Some(0x28),
+            Self::L => Some(0x25),
+            Self::Semicolon => Some(0x29),
+            Self::Apostrophe => Some(0x27),
+            Self::Z => Some(0x06),
+            Self::X => Some(0x07),
+            Self::C => Some(0x08),
+            Self::V => Some(0x09),
+            Self::B => Some(0x0B),
+            Self::N => Some(0x2D),
+            Self::M => Some(0x2E),
+            Self::Comma => Some(0x2B),
+            Self::Dot => Some(0x2F),
+            Self::Slash => Some(0x2C),
+            Self::Enter => Some(0x24),
+            Self::Tab => Some(0x30),
+            Self::Space => Some(0x31),
+            Self::Backspace => Some(0x33),
+            Self::Escape => Some(0x35),
+            Self::LeftShift => Some(0x38),
+            Self::RightShift => Some(0x3C),
+            Self::LeftCtrl => Some(0x3B),
+            Self::RightCtrl => Some(0x3E),
+            Self::LeftAlt => Some(0x3A),
+            Self::RightAlt => Some(0x3D),
+            Self::LeftMeta => Some(0x37),
+            Self::RightMeta => Some(0x36),
+            Self::CapsLock => Some(0x39),
+            Self::Pause | Self::Navigation => None,
+            Self::Other(c) => Some(c),
+        }
+    }
+
+    /// Returns `(unshifted, shifted, affected_by_capslock)` in RU ЙЦУКЕН (PC variant).
     pub const fn ru_chars(self) -> Option<(char, char, bool)> {
+        self.ru_chars_for(RuVariant::RussianPc)
+    }
+
+    /// Returns `(unshifted, shifted, affected_by_capslock)` in the requested Russian keyboard variant.
+    pub const fn ru_chars_for(self, variant: RuVariant) -> Option<(char, char, bool)> {
+        if matches!(variant, RuVariant::RussianApple) {
+            match self {
+                Self::Grave => return Some((']', '[', false)),
+                Self::Digit4 => return Some(('4', '%', false)),
+                Self::Digit5 => return Some(('5', ':', false)),
+                Self::Digit6 => return Some(('6', ',', false)),
+                Self::Digit7 => return Some(('7', '.', false)),
+                Self::Digit8 => return Some(('8', ';', false)),
+                Self::Backslash => return Some(('ё', 'Ё', true)),
+                Self::Slash => return Some(('/', '?', false)),
+                _ => {}
+            }
+        }
         Some(match self {
             Self::Grave => ('ё', 'Ё', true),
             Self::Digit1 => ('1', '!', false),
@@ -375,9 +545,14 @@ impl PhysicalKey {
 
     #[inline]
     pub const fn is_letter_in(self, layout: Layout) -> bool {
+        self.is_letter_in_variant(layout, RuVariant::RussianPc)
+    }
+
+    #[inline]
+    pub const fn is_letter_in_variant(self, layout: Layout, ru_variant: RuVariant) -> bool {
         match layout {
             Layout::En => matches!(self.en_chars(), Some((_, _, true))),
-            Layout::Ru => matches!(self.ru_chars(), Some((_, _, true))),
+            Layout::Ru => matches!(self.ru_chars_for(ru_variant), Some((_, _, true))),
         }
     }
 
@@ -500,9 +675,13 @@ impl KeyStroke {
     }
 
     pub const fn to_char(self, layout: Layout) -> Option<char> {
+        self.to_char_with_variant(layout, RuVariant::RussianPc)
+    }
+
+    pub const fn to_char_with_variant(self, layout: Layout, ru_variant: RuVariant) -> Option<char> {
         let entry = match layout {
             Layout::En => self.key.en_chars(),
-            Layout::Ru => self.key.ru_chars(),
+            Layout::Ru => self.key.ru_chars_for(ru_variant),
         };
         let Some((unshifted, shifted, capslock_affects)) = entry else {
             return None;
@@ -522,9 +701,24 @@ impl KeyStroke {
         want_upper: bool,
         target_capslock: bool,
     ) -> Self {
+        self.with_letter_case_with_variant(
+            target_layout,
+            want_upper,
+            target_capslock,
+            RuVariant::RussianPc,
+        )
+    }
+
+    pub const fn with_letter_case_with_variant(
+        self,
+        target_layout: Layout,
+        want_upper: bool,
+        target_capslock: bool,
+        ru_variant: RuVariant,
+    ) -> Self {
         let affects = match target_layout {
             Layout::En => matches!(self.key.en_chars(), Some((_, _, true))),
-            Layout::Ru => matches!(self.key.ru_chars(), Some((_, _, true))),
+            Layout::Ru => matches!(self.key.ru_chars_for(ru_variant), Some((_, _, true))),
         };
         if !affects {
             return Self {
@@ -541,11 +735,20 @@ impl KeyStroke {
     }
 }
 
-/// Decode a sequence of physical strokes into a string under the given layout.
+/// Decode a sequence of physical strokes into a string under the given layout (PC RU variant).
 pub fn decode_strokes(strokes: &[KeyStroke], layout: Layout) -> String {
+    decode_strokes_with_variant(strokes, layout, RuVariant::RussianPc)
+}
+
+/// Decode a sequence of physical strokes under the given layout and Russian keyboard variant.
+pub fn decode_strokes_with_variant(
+    strokes: &[KeyStroke],
+    layout: Layout,
+    ru_variant: RuVariant,
+) -> String {
     let mut out = String::with_capacity(strokes.len() * 2);
     for s in strokes {
-        if let Some(ch) = s.to_char(layout) {
+        if let Some(ch) = s.to_char_with_variant(layout, ru_variant) {
             out.push(ch);
         }
     }
@@ -554,6 +757,14 @@ pub fn decode_strokes(strokes: &[KeyStroke], layout: Layout) -> String {
 
 /// Encode a string typed in `layout` into synthetic `KeyStroke`s (for testing and selection conversion).
 pub fn encode_text_as_strokes(text: &str, layout: Layout) -> Vec<KeyStroke> {
+    encode_text_as_strokes_with_variant(text, layout, RuVariant::RussianPc)
+}
+
+pub fn encode_text_as_strokes_with_variant(
+    text: &str,
+    layout: Layout,
+    ru_variant: RuVariant,
+) -> Vec<KeyStroke> {
     let mut out = Vec::with_capacity(text.chars().count());
     for ch in text.chars() {
         if ch == ' ' {
@@ -562,7 +773,7 @@ pub fn encode_text_as_strokes(text: &str, layout: Layout) -> Vec<KeyStroke> {
         }
         let found = match layout {
             Layout::En => find_key_for_en(ch),
-            Layout::Ru => find_key_for_ru(ch),
+            Layout::Ru => find_key_for_ru(ch, ru_variant),
         };
         if let Some((key, shift)) = found {
             out.push(KeyStroke::new(key, shift, false));
@@ -587,10 +798,10 @@ fn find_key_for_en(ch: char) -> Option<(PhysicalKey, bool)> {
     None
 }
 
-fn find_key_for_ru(ch: char) -> Option<(PhysicalKey, bool)> {
+fn find_key_for_ru(ch: char, ru_variant: RuVariant) -> Option<(PhysicalKey, bool)> {
     for code in 2u16..=53 {
         let k = PhysicalKey::from_evdev(code);
-        if let Some((u, s, _)) = k.ru_chars() {
+        if let Some((u, s, _)) = k.ru_chars_for(ru_variant) {
             if ch == u {
                 return Some((k, false));
             }
@@ -605,15 +816,25 @@ fn find_key_for_ru(ch: char) -> Option<(PhysicalKey, bool)> {
 /// Convert arbitrary Unicode text (e.g. from selection/clipboard) between EN and RU layouts.
 /// Auto-detects direction if `from` is `None`.
 pub fn convert_selection_text(text: &str, from: Option<Layout>) -> (String, Layout) {
+    convert_selection_text_with_variant(text, from, RuVariant::RussianPc)
+}
+
+pub fn convert_selection_text_with_variant(
+    text: &str,
+    from: Option<Layout>,
+    ru_variant: RuVariant,
+) -> (String, Layout) {
     let src = from.unwrap_or_else(|| detect_dominant_script(text).unwrap_or(Layout::En));
     let dst = src.opposite();
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         let mapped = match src {
-            Layout::En => find_key_for_en(ch)
-                .and_then(|(k, shift)| KeyStroke::new(k, shift, false).to_char(dst)),
-            Layout::Ru => find_key_for_ru(ch)
-                .and_then(|(k, shift)| KeyStroke::new(k, shift, false).to_char(dst)),
+            Layout::En => find_key_for_en(ch).and_then(|(k, shift)| {
+                KeyStroke::new(k, shift, false).to_char_with_variant(dst, ru_variant)
+            }),
+            Layout::Ru => find_key_for_ru(ch, ru_variant).and_then(|(k, shift)| {
+                KeyStroke::new(k, shift, false).to_char_with_variant(dst, ru_variant)
+            }),
         };
         out.push(mapped.unwrap_or(ch));
     }
@@ -697,5 +918,64 @@ mod tests {
         let (converted_en, target_en) = convert_selection_text("руддщ цщкдв", None);
         assert_eq!(target_en, Layout::En);
         assert_eq!(converted_en, "hello world");
+    }
+
+    #[test]
+    fn macos_keycodes_and_apple_russian_variant() {
+        // Verify ANSI Events.h round-trip for representative keys & ISO/JIS non-swap.
+        assert_eq!(PhysicalKey::from_macos_keycode(0x00), PhysicalKey::A);
+        assert_eq!(PhysicalKey::from_macos_keycode(0x32), PhysicalKey::Grave);
+        assert_eq!(
+            PhysicalKey::from_macos_keycode(0x2A),
+            PhysicalKey::Backslash
+        );
+        assert_eq!(
+            PhysicalKey::from_macos_keycode(0x33),
+            PhysicalKey::Backspace
+        );
+        assert_eq!(PhysicalKey::from_macos_keycode(0x31), PhysicalKey::Space);
+        assert_eq!(PhysicalKey::from_macos_keycode(0x24), PhysicalKey::Enter);
+        assert_eq!(
+            PhysicalKey::from_macos_keycode(0x75),
+            PhysicalKey::Navigation
+        );
+        assert_eq!(
+            PhysicalKey::from_macos_keycode(0x0A),
+            PhysicalKey::Other(0x0A)
+        );
+        assert_eq!(PhysicalKey::A.to_macos_keycode(), Some(0x00));
+        assert_eq!(PhysicalKey::Backspace.to_macos_keycode(), Some(0x33));
+
+        // Apple Russian (`com.apple.keylayout.Russian`): Backslash = ё, Shift+6 = `,`, Shift+7 = `.`, Slash = `/` / `?`.
+        assert_eq!(
+            KeyStroke::new(PhysicalKey::Backslash, false, false)
+                .to_char_with_variant(Layout::Ru, RuVariant::RussianApple),
+            Some('ё')
+        );
+        assert_eq!(
+            KeyStroke::new(PhysicalKey::Digit6, true, false)
+                .to_char_with_variant(Layout::Ru, RuVariant::RussianApple),
+            Some(',')
+        );
+        assert_eq!(
+            KeyStroke::new(PhysicalKey::Digit7, true, false)
+                .to_char_with_variant(Layout::Ru, RuVariant::RussianApple),
+            Some('.')
+        );
+        assert_eq!(
+            KeyStroke::new(PhysicalKey::Slash, true, false)
+                .to_char_with_variant(Layout::Ru, RuVariant::RussianApple),
+            Some('?')
+        );
+
+        let strokes = encode_text_as_strokes("\\krf", Layout::En);
+        assert_eq!(
+            decode_strokes_with_variant(&strokes, Layout::Ru, RuVariant::RussianApple),
+            "ёлка"
+        );
+        let (q_converted, q_target) =
+            convert_selection_text_with_variant("rfr ltkf?", None, RuVariant::RussianApple);
+        assert_eq!(q_target, Layout::Ru);
+        assert_eq!(q_converted, "как дела?");
     }
 }

@@ -1,0 +1,48 @@
+[package]
+name = "rasklad-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "macOS platform backend for rasklad: 0-ms lock-free CGEventTap, Carbon TIS layout switching (Russian PC & Apple Russian), AX/SecureInput password guard, and native NSStatusBar menu"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rasklad-core = { path = "../rasklad-core" }
+rasklad-ipc = { path = "../rasklad-ipc" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+libc.workspace = true
+rtrb = "0.3.2"
+objc2 = "0.6.2"
+objc2-foundation = { version = "0.3.1", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSObject",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+] }
+objc2-app-kit = { version = "0.3.1", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWorkspace",
+] }

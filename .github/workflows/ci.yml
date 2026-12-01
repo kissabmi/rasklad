@@ -124,3 +124,65 @@ jobs:
           name: rasklad-windows-x86_64
           path: ci-dist/rasklad-windows-x86_64-ci.zip
           if-no-files-found: error
+
+  macos:
+    name: macOS (Universal arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests & accuracy benchmark (release)
+        run: cargo test --workspace --release
+
+      - name: Build universal macOS release binary (arm64 + x86_64)
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin -p rasklad
+          cargo build --release --locked --target x86_64-apple-darwin -p rasklad
+          mkdir -p ci-dist/stage
+          lipo -create \
+            target/aarch64-apple-darwin/release/rasklad \
+            target/x86_64-apple-darwin/release/rasklad \
+            -output ci-dist/stage/rasklad
+          chmod 755 ci-dist/stage/rasklad
+          # Ad-hoc sign AFTER lipo so the universal Mach-O signature is valid!
+          codesign --force --sign - ci-dist/stage/rasklad
+          codesign --verify --verbose=2 ci-dist/stage/rasklad
+
+      - name: Smoke check universal binary & frameworks
+        run: |
+          lipo -archs ci-dist/stage/rasklad
+          otool -L ci-dist/stage/rasklad
+          ./ci-dist/stage/rasklad --version
+          ./ci-dist/stage/rasklad doctor
+          ./ci-dist/stage/rasklad doctor --test ghbdtn
+          ./ci-dist/stage/rasklad doctor --test "руддщ"
+          ./ci-dist/stage/rasklad doctor --test "ltkf&"
+          ls -lh ci-dist/stage/rasklad
+
+      - name: Package CI tarball with licenses
+        run: |
+          install -m 644 LICENSE THIRD_PARTY_LICENSES.md ci-dist/stage/
+          install -m 644 data/LICENSE-DATA ci-dist/stage/LICENSE-DATA
+          tar -czf ci-dist/rasklad-macos-universal-ci.tar.gz -C ci-dist/stage .
+
+      - name: Upload macOS universal archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rasklad-macos-universal
+          path: ci-dist/rasklad-macos-universal-ci.tar.gz
+          if-no-files-found: error

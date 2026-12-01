@@ -76,6 +76,7 @@ pub fn run_agent(opts: WinAgentOptions) -> Result<(), String> {
         can_hold_enter: true,
         total_corrections: 0,
         degraded_reason: degraded_reason.clone(),
+        layout_source_id: None,
     }));
 
     spawn_control_pipe_server(Arc::clone(&status_shared), ctrl_tx.clone())?;

@@ -9,22 +9,44 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// Default privileged helper socket path on Linux.
 pub const DEFAULT_HELPER_SOCKET: &str = "/run/rasklad/helper.sock";
 
-/// Resolve the per-user private agent control socket path on Linux.
-/// Uses `$XDG_RUNTIME_DIR/rasklad/agent.sock`, or a UID-private `/tmp/rasklad-<uid>/agent.sock`.
+/// Resolve the per-user private agent control socket path on Unix.
+/// - Linux: `$XDG_RUNTIME_DIR/rasklad/agent.sock`, fallback `/tmp/rasklad-<uid>/agent.sock`.
+/// - macOS: `~/Library/Caches/rasklad/agent.sock` (respecting Darwin's 104-byte `sun_path` limit,
+///   falling back to `/tmp/rasklad-<uid>/agent.sock` if `$HOME` is exceptionally long).
 pub fn agent_control_socket_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("rasklad").join("agent.sock");
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let candidate = PathBuf::from(&home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("rasklad")
+                    .join("agent.sock");
+                if candidate.as_os_str().len() < 96 {
+                    return candidate;
+                }
+            }
         }
-    }
-    #[cfg(unix)]
-    {
         let uid = unsafe { libc::geteuid() };
-        PathBuf::from(format!("/tmp/rasklad-{uid}")).join("agent.sock")
+        return PathBuf::from(format!("/tmp/rasklad-{uid}")).join("agent.sock");
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "macos"))]
     {
-        PathBuf::from("rasklad-agent.sock")
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("rasklad").join("agent.sock");
+            }
+        }
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::geteuid() };
+            PathBuf::from(format!("/tmp/rasklad-{uid}")).join("agent.sock")
+        }
+        #[cfg(not(unix))]
+        {
+            PathBuf::from("rasklad-agent.sock")
+        }
     }
 }
 
@@ -136,6 +158,10 @@ pub struct AgentStatus {
     pub can_hold_enter: bool,
     pub total_corrections: u64,
     pub degraded_reason: Option<String>,
+    /// Optional platform-specific layout source identifier (e.g. macOS TIS ID like
+    /// `com.apple.keylayout.RussianWin` or `unknown` when an unsupported IME/layout is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_source_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

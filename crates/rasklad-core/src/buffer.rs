@@ -1,6 +1,6 @@
-use crate::classifier::{classify, Decision, DecisionReason};
+use crate::classifier::{classify_with_variant, Decision, DecisionReason};
 use crate::config::{AppProfile, FieldState, RaskladConfig};
-use crate::keymap::{decode_strokes, KeyStroke, Layout, PhysicalKey};
+use crate::keymap::{decode_strokes_with_variant, KeyStroke, Layout, PhysicalKey, RuVariant};
 use crate::undo::{UndoManager, UndoSnapshot};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -58,6 +58,7 @@ pub struct Engine {
     persistent_ignore: HashSet<String>,
     undo: UndoManager,
     layout: Layout,
+    ru_variant: RuVariant,
     profile: AppProfile,
     field_state: FieldState,
     focus_epoch: u64,
@@ -84,6 +85,7 @@ impl Engine {
             persistent_ignore,
             undo: UndoManager::default(),
             layout: initial_layout,
+            ru_variant: RuVariant::RussianPc,
             profile: AppProfile::General,
             field_state: FieldState::Unknown,
             focus_epoch: 1,
@@ -124,6 +126,17 @@ impl Engine {
 
     pub fn layout(&self) -> Layout {
         self.layout
+    }
+
+    pub fn ru_variant(&self) -> RuVariant {
+        self.ru_variant
+    }
+
+    pub fn set_ru_variant(&mut self, variant: RuVariant) {
+        if self.ru_variant != variant {
+            self.ru_variant = variant;
+            self.clear_all_buffers();
+        }
     }
 
     pub fn profile(&self) -> AppProfile {
@@ -433,14 +446,16 @@ impl Engine {
         }
 
         let mut session_set = HashSet::new();
-        let src_lower = decode_strokes(&strokes, self.layout).to_lowercase();
+        let src_lower =
+            decode_strokes_with_variant(&strokes, self.layout, self.ru_variant).to_lowercase();
         if self.undo.is_session_ignored(&src_lower) {
             session_set.insert(src_lower.clone());
         }
 
-        let decision = classify(
+        let decision = classify_with_variant(
             &strokes,
             self.layout,
+            self.ru_variant,
             capslock_at_trigger,
             &self.config,
             &self.persistent_ignore,
@@ -542,7 +557,8 @@ impl Engine {
         };
 
         let target_layout = self.layout.opposite();
-        let replacement_text = decode_strokes(&strokes, target_layout);
+        let replacement_text =
+            decode_strokes_with_variant(&strokes, target_layout, self.ru_variant);
         let backspaces = strokes.len() + usize::from(had_space);
         let trigger = if had_space {
             Some(PhysicalKey::Space)
@@ -580,7 +596,11 @@ impl Engine {
         } else {
             None
         };
-        let restore_text = decode_strokes(&snap.original_strokes, snap.original_layout);
+        let restore_text = decode_strokes_with_variant(
+            &snap.original_strokes,
+            snap.original_layout,
+            self.ru_variant,
+        );
         self.layout = snap.original_layout;
         let extra_trigger = usize::from(snap.trigger.is_some());
         Some(UndoPlan {

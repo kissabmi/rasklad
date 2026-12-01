@@ -40,6 +40,8 @@ copyright notices are reproduced below together with the MIT permission notice:
 - `zbus`, `zbus_macros`, `zbus_names`, `zvariant`, `zvariant_derive`, `zvariant_utils` (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 - `zcheapstr` (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
 - `endi`, `quick-xml`, `valuable`, `winnow`, `zmij` (MIT): Copyright (c) their respective authors
+- `objc2`, `objc2-foundation`, `objc2-app-kit` (MIT): Copyright (c) 2022–2025 Mads Marquart & objc2 contributors
+- `rtrb` (MIT OR Apache-2.0): Copyright (c) 2020 Matthias Geier
 - `ksni` (Unlicense): Public domain dedication
 
 ### Standard MIT License Permission Notice

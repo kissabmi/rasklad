@@ -1,0 +1,522 @@
+//! Strictly 0-ms lock-free `CGEventTap` input layer on a dedicated `CFRunLoop` thread.
+//! - ZERO mutexes, ZERO allocations, ZERO logging, ZERO AX/TIS calls inside the callback!
+//! - Pre-allocated bounded SPSC ring buffers (`rtrb`):
+//!   - `event_tx` (256 slots): tap -> worker physical events
+//!   - `queue_tx` (64 slots): tap -> worker physical keys queued during an active hold
+//! - Reserves SPSC slots BEFORE suppressing any trigger key.
+//! - Handles `kCGEventTapDisabledByTimeout` and `kCGEventTapDisabledByUserInput` before reading event.
+//! - Independent 30 ms `CFRunLoopTimer` watchdog enforces the 220 ms hold deadline even if no
+//!   subsequent key arrives!
+
+use crate::ffi::{
+    kCFRunLoopCommonModes, CFAbsoluteTimeGetCurrent, CFMachPortCreateRunLoopSource,
+    CFMachPortInvalidate, CFMachPortRef, CFRunLoopAddSource, CFRunLoopAddTimer,
+    CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopRun, CFRunLoopStop, CFRunLoopTimerContext,
+    CFRunLoopTimerCreate, CFRunLoopTimerInvalidate, CFRunLoopTimerRef, CFRunLoopWakeUp, CFTypeRef,
+    CGEventFlags, CGEventGetFlags, CGEventGetIntegerValueField, CGEventRef, CGEventTapCreate,
+    CGEventTapEnable, CGEventTapIsEnabled, CGEventTapProxy, CGEventType, CfOwned,
+    K_CG_EVENT_FLAGS_CHANGED, K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT, K_CG_EVENT_FLAG_MASK_ALTERNATE,
+    K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SECONDARY_FN,
+    K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_KEY_DOWN, K_CG_EVENT_KEY_UP, K_CG_EVENT_LEFT_MOUSE_DOWN,
+    K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID,
+    K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
+    K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_DEFAULT,
+    K_CG_HEAD_INSERT_EVENT_TAP, K_CG_KEYBOARD_EVENT_AUTOREPEAT, K_CG_KEYBOARD_EVENT_KEYCODE,
+    K_CG_SESSION_EVENT_TAP, NX_DEVICE_LALT_MASK, NX_DEVICE_LCMD_MASK, NX_DEVICE_LCTL_MASK,
+    NX_DEVICE_LSHIFT_MASK, NX_DEVICE_RALT_MASK, NX_DEVICE_RCMD_MASK, NX_DEVICE_RCTL_MASK,
+    NX_DEVICE_RSHIFT_MASK,
+};
+use crate::inject::{QueuedMacKey, RASKLAD_MAGIC_USER_DATA};
+use rasklad_core::ModifierState;
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const HOLD_DEADLINE: Duration = Duration::from_millis(220);
+
+const KVK_RETURN: u16 = 0x24;
+const KVK_SPACE: u16 = 0x31;
+const KVK_BACKSPACE: u16 = 0x33;
+const KVK_Z: u16 = 0x06;
+const KVK_LSHIFT: u16 = 0x38;
+const KVK_RSHIFT: u16 = 0x3C;
+const KVK_LCTRL: u16 = 0x3B;
+const KVK_RCTRL: u16 = 0x3E;
+const KVK_LOPT: u16 = 0x3A;
+const KVK_ROPT: u16 = 0x3D;
+const KVK_LCMD: u16 = 0x37;
+const KVK_RCMD: u16 = 0x36;
+
+// Atomic O(1) policy bits mirrored from worker -> tap thread.
+pub const POLICY_ACTIVE: u32 = 1 << 0;
+pub const POLICY_HOLD_SPACE: u32 = 1 << 1;
+pub const POLICY_HOLD_ENTER: u32 = 1 << 2;
+pub const POLICY_HOLD_BACKSPACE_UNDO: u32 = 1 << 3;
+pub const POLICY_HOLD_CTRL_SHIFT_SPACE: u32 = 1 << 4;
+pub const POLICY_HOLD_CTRL_SHIFT_Z: u32 = 1 << 5;
+
+#[derive(Debug, Clone, Copy)]
+pub enum TapEvent {
+    Key {
+        keycode: u16,
+        is_down: bool,
+        is_repeat: bool,
+        mods: ModifierState,
+        secondary_fn: bool,
+        hold_id: Option<u64>,
+        focus_epoch: u64,
+        at: Instant,
+    },
+    PointerClick,
+    ForeignSyntheticReset,
+    TapDisabled {
+        by_timeout: bool,
+        reenabled: bool,
+    },
+    HoldTimedOut {
+        hold_id: u64,
+    },
+}
+
+/// Lock-free shared atomics between tap thread and worker thread.
+pub struct TapShared {
+    pub policy_bits: AtomicU32,
+    pub focus_epoch: AtomicU64,
+    pub active_hold_id: AtomicU64,
+    pub replaying_active: AtomicBool,
+    pub live_flags: AtomicU64,
+    pub user_paused: AtomicBool,
+    pub tap_enabled: AtomicBool,
+    pub tap_runloop_ptr: AtomicUsize,
+}
+
+impl Default for TapShared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TapShared {
+    pub fn new() -> Self {
+        Self {
+            policy_bits: AtomicU32::new(0),
+            focus_epoch: AtomicU64::new(1),
+            active_hold_id: AtomicU64::new(0),
+            replaying_active: AtomicBool::new(false),
+            live_flags: AtomicU64::new(0),
+            user_paused: AtomicBool::new(false),
+            tap_enabled: AtomicBool::new(false),
+            tap_runloop_ptr: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn set_policy_bits(&self, bits: u32) {
+        self.policy_bits.store(bits, Ordering::Release);
+    }
+
+    pub fn finish_replay(&self, hold_id: u64) {
+        let _ =
+            self.active_hold_id
+                .compare_exchange(hold_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        self.replaying_active.store(false, Ordering::Release);
+    }
+
+    pub fn stop_tap_loop(&self) {
+        let ptr = self.tap_runloop_ptr.load(Ordering::Acquire) as CFRunLoopRef;
+        if !ptr.is_null() {
+            unsafe {
+                CFRunLoopStop(ptr);
+                CFRunLoopWakeUp(ptr);
+            }
+        }
+    }
+}
+
+pub struct TapConsumers {
+    pub event_rx: Consumer<TapEvent>,
+    pub queue_rx: Consumer<QueuedMacKey>,
+}
+
+pub fn create_tap_channels() -> (TapProducers, TapConsumers) {
+    let (event_tx, event_rx) = RingBuffer::<TapEvent>::new(256);
+    let (queue_tx, queue_rx) = RingBuffer::<QueuedMacKey>::new(64);
+    (
+        TapProducers { event_tx, queue_tx },
+        TapConsumers { event_rx, queue_rx },
+    )
+}
+
+pub struct TapProducers {
+    pub event_tx: Producer<TapEvent>,
+    pub queue_tx: Producer<QueuedMacKey>,
+}
+
+/// Thread-local state owned exclusively by the `CGEventTap` callback + watchdog timer on the tap thread.
+struct TapContext {
+    shared: Arc<TapShared>,
+    port: CFMachPortRef,
+    event_tx: Producer<TapEvent>,
+    queue_tx: Producer<QueuedMacKey>,
+    suppress_up_kc: Option<u16>,
+    hold_started_at: Option<Instant>,
+    next_hold_id: u64,
+    last_flags: CGEventFlags,
+    self_pid: i64,
+}
+
+/// Run the `CGEventTap` + 30 ms watchdog `CFRunLoop` on the current (dedicated) thread.
+pub fn run_tap_thread(shared: Arc<TapShared>, producers: TapProducers) -> Result<(), String> {
+    let mask: u64 = (1u64 << K_CG_EVENT_KEY_DOWN)
+        | (1u64 << K_CG_EVENT_KEY_UP)
+        | (1u64 << K_CG_EVENT_FLAGS_CHANGED)
+        | (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
+        | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
+        | (1u64 << K_CG_EVENT_OTHER_MOUSE_DOWN);
+
+    let mut ctx = Box::new(TapContext {
+        shared: Arc::clone(&shared),
+        port: std::ptr::null_mut(),
+        event_tx: producers.event_tx,
+        queue_tx: producers.queue_tx,
+        suppress_up_kc: None,
+        hold_started_at: None,
+        next_hold_id: 1,
+        last_flags: 0,
+        self_pid: std::process::id() as i64,
+    });
+    let ctx_ptr: *mut TapContext = &mut *ctx;
+
+    unsafe {
+        let port = CGEventTapCreate(
+            K_CG_SESSION_EVENT_TAP,
+            K_CG_HEAD_INSERT_EVENT_TAP,
+            K_CG_EVENT_TAP_OPTION_DEFAULT,
+            mask,
+            tap_callback,
+            ctx_ptr.cast::<c_void>(),
+        );
+        if port.is_null() {
+            shared.tap_enabled.store(false, Ordering::Release);
+            return Err(
+                "CGEventTapCreate returned null (grant Accessibility & Input Monitoring permissions in System Settings -> Privacy & Security)"
+                    .into(),
+            );
+        }
+        let port_owned = CfOwned::from_owned(port as CFTypeRef).unwrap();
+        ctx.port = port;
+
+        let Some(source) =
+            CfOwned::from_owned(
+                CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) as CFTypeRef
+            )
+        else {
+            CFMachPortInvalidate(port);
+            shared.tap_enabled.store(false, Ordering::Release);
+            return Err("CFMachPortCreateRunLoopSource failed".into());
+        };
+
+        let mut timer_ctx = CFRunLoopTimerContext {
+            version: 0,
+            info: ctx_ptr.cast::<c_void>(),
+            retain: None,
+            release: None,
+            copy_description: None,
+        };
+        let timer = CfOwned::from_owned(CFRunLoopTimerCreate(
+            std::ptr::null(),
+            CFAbsoluteTimeGetCurrent() + 0.03,
+            0.03,
+            0,
+            0,
+            watchdog_timer_callback,
+            &mut timer_ctx,
+        ) as CFTypeRef);
+
+        let rl = CFRunLoopGetCurrent();
+        shared.tap_runloop_ptr.store(rl as usize, Ordering::Release);
+
+        CFRunLoopAddSource(rl, source.as_mut_ptr(), kCFRunLoopCommonModes);
+        if let Some(ref t) = timer {
+            CFRunLoopAddTimer(rl, t.as_mut_ptr(), kCFRunLoopCommonModes);
+        }
+        CGEventTapEnable(port, 1);
+        shared
+            .tap_enabled
+            .store(CGEventTapIsEnabled(port) != 0, Ordering::Release);
+
+        CFRunLoopRun();
+
+        shared.tap_runloop_ptr.store(0, Ordering::Release);
+        shared.tap_enabled.store(false, Ordering::Release);
+        if let Some(ref t) = timer {
+            CFRunLoopTimerInvalidate(t.as_mut_ptr());
+        }
+        CFMachPortInvalidate(port_owned.as_mut_ptr());
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn watchdog_timer_callback(_timer: CFRunLoopTimerRef, info: *mut c_void) {
+    if info.is_null() {
+        return;
+    }
+    let ctx = &mut *(info as *mut TapContext);
+    if !ctx.shared.replaying_active.load(Ordering::Acquire) {
+        ctx.hold_started_at = None;
+        return;
+    }
+    if let Some(started) = ctx.hold_started_at {
+        if started.elapsed() >= HOLD_DEADLINE {
+            let hid = ctx.shared.active_hold_id.swap(0, Ordering::AcqRel);
+            ctx.shared.replaying_active.store(false, Ordering::Release);
+            ctx.hold_started_at = None;
+            ctx.suppress_up_kc = None;
+            let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+        }
+    }
+}
+
+unsafe extern "C" fn tap_callback(
+    _proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef {
+    if user_info.is_null() {
+        return event;
+    }
+    let ctx = &mut *(user_info as *mut TapContext);
+
+    // 1. Handle tap-disabled notifications BEFORE inspecting event fields!
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        let by_timeout = event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT;
+        ctx.shared.active_hold_id.store(0, Ordering::Release);
+        ctx.shared.replaying_active.store(false, Ordering::Release);
+        ctx.hold_started_at = None;
+        ctx.suppress_up_kc = None;
+        ctx.last_flags = 0;
+
+        let reenabled = if !ctx.shared.user_paused.load(Ordering::Acquire) && !ctx.port.is_null() {
+            CGEventTapEnable(ctx.port, 1);
+            CGEventTapIsEnabled(ctx.port) != 0
+        } else {
+            false
+        };
+        ctx.shared.tap_enabled.store(reenabled, Ordering::Release);
+        let _ = ctx.event_tx.push(TapEvent::TapDisabled {
+            by_timeout,
+            reenabled,
+        });
+        return event;
+    }
+
+    if event.is_null() {
+        return event;
+    }
+
+    // 2. Always pass our own synthetic events immediately (zero recursion).
+    let user_data = CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA);
+    if user_data == RASKLAD_MAGIC_USER_DATA {
+        return event;
+    }
+
+    // 3. Mouse clicks reset buffer passively (never suppressed).
+    if event_type == K_CG_EVENT_LEFT_MOUSE_DOWN
+        || event_type == K_CG_EVENT_RIGHT_MOUSE_DOWN
+        || event_type == K_CG_EVENT_OTHER_MOUSE_DOWN
+    {
+        let _ = ctx.event_tx.push(TapEvent::PointerClick);
+        return event;
+    }
+
+    // 4. Recognize obvious foreign synthetic events posted by another PID -> reset buffer & pass through.
+    let source_pid = CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID);
+    if source_pid > 0 && source_pid != ctx.self_pid {
+        let _ = ctx.event_tx.push(TapEvent::ForeignSyntheticReset);
+        return event;
+    }
+
+    let flags = CGEventGetFlags(event);
+    ctx.shared.live_flags.store(flags, Ordering::Release);
+    let keycode = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+    let now = Instant::now();
+
+    let (is_down, is_up, is_repeat) = match event_type {
+        K_CG_EVENT_KEY_DOWN => {
+            let rep = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT) != 0;
+            (true, false, rep)
+        }
+        K_CG_EVENT_KEY_UP => (false, true, false),
+        K_CG_EVENT_FLAGS_CHANGED => {
+            let down = modifier_edge_is_down(keycode, ctx.last_flags, flags);
+            ctx.last_flags = flags;
+            (down, !down, false)
+        }
+        _ => return event,
+    };
+
+    if event_type != K_CG_EVENT_FLAGS_CHANGED {
+        ctx.last_flags = flags;
+    }
+
+    // 5. While a hold/replacement is in flight, queue subsequent physical key edges lock-free!
+    if ctx.shared.replaying_active.load(Ordering::Acquire) {
+        let timed_out = ctx
+            .hold_started_at
+            .is_some_and(|t| now.duration_since(t) >= HOLD_DEADLINE);
+        if !timed_out {
+            if is_up && ctx.suppress_up_kc == Some(keycode) {
+                ctx.suppress_up_kc = None;
+                return std::ptr::null_mut();
+            }
+            if event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP {
+                if ctx
+                    .queue_tx
+                    .push(QueuedMacKey {
+                        keycode,
+                        is_up,
+                        flags,
+                    })
+                    .is_ok()
+                {
+                    return std::ptr::null_mut();
+                }
+                // Queue full -> abort hold & let this key pass cleanly!
+                let hid = ctx.shared.active_hold_id.swap(0, Ordering::AcqRel);
+                ctx.shared.replaying_active.store(false, Ordering::Release);
+                ctx.hold_started_at = None;
+                let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+            }
+        } else {
+            let hid = ctx.shared.active_hold_id.swap(0, Ordering::AcqRel);
+            ctx.shared.replaying_active.store(false, Ordering::Release);
+            ctx.hold_started_at = None;
+            let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+        }
+    }
+
+    // Consume paired key-up of a trigger key we suppressed on key-down.
+    if is_up && ctx.suppress_up_kc == Some(keycode) {
+        ctx.suppress_up_kc = None;
+        return std::ptr::null_mut();
+    }
+
+    let mods = ModifierState {
+        shift: (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0,
+        ctrl: (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0,
+        alt: (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0,
+        meta: (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0,
+        capslock: (flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0,
+    };
+    let secondary_fn = (flags & K_CG_EVENT_FLAG_MASK_SECONDARY_FN) != 0;
+    let bits = ctx.shared.policy_bits.load(Ordering::Acquire);
+    let epoch = ctx.shared.focus_epoch.load(Ordering::Acquire);
+
+    // 6. O(1) trigger hold decision (ONLY when event_tx has >= 2 free slots so we never suppress blindly!).
+    let should_hold = event_type == K_CG_EVENT_KEY_DOWN
+        && !is_repeat
+        && !secondary_fn
+        && (bits & POLICY_ACTIVE) != 0
+        && ctx.event_tx.slots() >= 2
+        && (((keycode == KVK_SPACE && (bits & POLICY_HOLD_SPACE) != 0)
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.meta)
+            || ((keycode == KVK_RETURN && (bits & POLICY_HOLD_ENTER) != 0)
+                && !mods.shift
+                && !mods.ctrl
+                && !mods.alt
+                && !mods.meta)
+            || ((keycode == KVK_BACKSPACE && (bits & POLICY_HOLD_BACKSPACE_UNDO) != 0)
+                && !mods.shift
+                && !mods.ctrl
+                && !mods.alt
+                && !mods.meta)
+            || ((keycode == KVK_SPACE && (bits & POLICY_HOLD_CTRL_SHIFT_SPACE) != 0)
+                && mods.ctrl
+                && mods.shift
+                && !mods.alt
+                && !mods.meta)
+            || ((keycode == KVK_Z && (bits & POLICY_HOLD_CTRL_SHIFT_Z) != 0)
+                && mods.ctrl
+                && mods.shift
+                && !mods.alt
+                && !mods.meta));
+
+    if should_hold {
+        let hold_id = ctx.next_hold_id;
+        ctx.next_hold_id = ctx.next_hold_id.wrapping_add(1).max(1);
+        ctx.hold_started_at = Some(now);
+        ctx.suppress_up_kc = Some(keycode);
+        ctx.shared.active_hold_id.store(hold_id, Ordering::Release);
+        ctx.shared.replaying_active.store(true, Ordering::Release);
+        if ctx
+            .event_tx
+            .push(TapEvent::Key {
+                keycode,
+                is_down: true,
+                is_repeat: false,
+                mods,
+                secondary_fn,
+                hold_id: Some(hold_id),
+                focus_epoch: epoch,
+                at: now,
+            })
+            .is_ok()
+        {
+            return std::ptr::null_mut();
+        }
+        // Fallback if push failed unexpectedly: never leave hold dangling!
+        ctx.shared.active_hold_id.store(0, Ordering::Release);
+        ctx.shared.replaying_active.store(false, Ordering::Release);
+        ctx.hold_started_at = None;
+        ctx.suppress_up_kc = None;
+    }
+
+    let _ = ctx.event_tx.push(TapEvent::Key {
+        keycode,
+        is_down,
+        is_repeat,
+        mods,
+        secondary_fn,
+        hold_id: None,
+        focus_epoch: epoch,
+        at: now,
+    });
+    event
+}
+
+/// Determine whether a `kCGEventFlagsChanged` edge for `keycode` is a press or release
+/// using device-dependent left/right modifier masks so releasing LeftShift while RightShift
+/// is still held keeps aggregate Shift asserted.
+fn modifier_edge_is_down(keycode: u16, prev: CGEventFlags, curr: CGEventFlags) -> bool {
+    let specific_mask = match keycode {
+        KVK_LSHIFT => Some(NX_DEVICE_LSHIFT_MASK),
+        KVK_RSHIFT => Some(NX_DEVICE_RSHIFT_MASK),
+        KVK_LCTRL => Some(NX_DEVICE_LCTL_MASK),
+        KVK_RCTRL => Some(NX_DEVICE_RCTL_MASK),
+        KVK_LOPT => Some(NX_DEVICE_LALT_MASK),
+        KVK_ROPT => Some(NX_DEVICE_RALT_MASK),
+        KVK_LCMD => Some(NX_DEVICE_LCMD_MASK),
+        KVK_RCMD => Some(NX_DEVICE_RCMD_MASK),
+        _ => None,
+    };
+    if let Some(m) = specific_mask {
+        if ((prev ^ curr) & m) != 0 {
+            return (curr & m) != 0;
+        }
+    }
+    let agg_mask = match keycode {
+        KVK_LSHIFT | KVK_RSHIFT => K_CG_EVENT_FLAG_MASK_SHIFT,
+        KVK_LCTRL | KVK_RCTRL => K_CG_EVENT_FLAG_MASK_CONTROL,
+        KVK_LOPT | KVK_ROPT => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        KVK_LCMD | KVK_RCMD => K_CG_EVENT_FLAG_MASK_COMMAND,
+        0x39 => K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT,
+        _ => return false,
+    };
+    (curr & agg_mask) != 0
+}

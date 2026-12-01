@@ -1,6 +1,6 @@
 # Maintainer: kissabmi <https://github.com/kissabmi/rasklad>
 pkgname=rasklad
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Lightweight cross-platform RU <-> EN automatic keyboard layout switcher (Wayland + X11)"
 arch=('x86_64' 'aarch64')

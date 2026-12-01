@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Universal Linux installer for rasklad (https://github.com/kissabmi/rasklad)
+# Universal Linux & macOS installer for rasklad (https://github.com/kissabmi/rasklad)
 # - Verifies SHA-256 of the downloaded archive against SHA256SUMS.txt
-# - Manual system installs go into /usr/local (never overwrites distro /usr/bin packages)
-# - Records a root-owned install manifest (/usr/local/share/rasklad/install-manifest.env)
-#   so uninstall.sh only removes what this installer created
-# - Unprivileged X11 mode (--x11-only) installs strictly under ~/.local with zero sudo
+# - macOS (Darwin): unprivileged per-user install into ~/.local/bin + LaunchAgent (gui/$UID)
+# - Linux Wayland / full X11: installs into /usr/local + isolated rasklad-helper.service
+#   (never overwrites distro /usr/bin packages or pre-existing non-system users)
+# - Linux X11-only (--x11-only): unprivileged per-user install under ~/.local with zero sudo
 
 REPO="${RASKLAD_REPO:-kissabmi/rasklad}"
 VERSION="${RASKLAD_VERSION:-latest}"
@@ -14,6 +14,8 @@ MODE="auto"
 LOCAL_BIN=""
 ENABLE_SERVICES="1"
 INSTALL_GNOME_EXT="0"
+
+OS_NAME="$(uname -s)"
 
 SYS_BIN="/usr/local/bin/rasklad"
 SYS_MANIFEST_DIR="/usr/local/share/rasklad"
@@ -30,11 +32,11 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
   --version <vX.Y.Z|latest>  Release tag to install (default: latest)
-  --x11-only                 Unprivileged per-user install (~/.local/bin, zero sudo, passive XI2)
-  --with-helper              Install isolated rasklad-helper.service into /usr/local (Wayland & full X11)
+  --x11-only                 Linux: unprivileged per-user install (~/.local/bin, zero sudo, passive XI2)
+  --with-helper              Linux: install isolated rasklad-helper.service into /usr/local (Wayland & full X11)
   --local-bin <path>         Install from a local built `rasklad` binary instead of downloading
-  --install-gnome-ext        Also install bundled GNOME Shell 45-51 extension
-  --no-enable                Do not enable/start systemd services automatically
+  --install-gnome-ext        Linux GNOME: also install bundled GNOME Shell 45-51 extension
+  --no-enable                Do not enable/start systemd or LaunchAgent services automatically
   -h, --help                 Show this help
 EOF
 }
@@ -51,6 +53,168 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
+
+TMPDIR_WORK="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_WORK"' EXIT
+ASSET_ROOT="${TMPDIR_WORK}/unpacked"
+mkdir -p "$ASSET_ROOT"
+
+verify_sha256() {
+  local workdir="$1" file="$2"
+  local expected expected_hash actual_hash
+  expected="$(grep -E "  (\./)?${file}\$" "${workdir}/SHA256SUMS.txt" | head -n 1 || true)"
+  if [[ -z "$expected" ]]; then
+    echo "Checksum entry for ${file} missing from SHA256SUMS.txt" >&2
+    exit 1
+  fi
+  expected_hash="$(printf '%s\n' "$expected" | awk '{print $1}')"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$workdir" && printf '%s  %s\n' "$expected_hash" "$file" | sha256sum -c -)
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_hash="$(shasum -a 256 "${workdir}/${file}" | awk '{print $1}')"
+    if [[ "$actual_hash" != "$expected_hash" ]]; then
+      echo "SHA-256 mismatch for ${file}: expected ${expected_hash}, got ${actual_hash}" >&2
+      exit 1
+    fi
+    echo "${file}: OK"
+  else
+    echo "Neither sha256sum nor shasum is available to verify checksums" >&2
+    exit 1
+  fi
+}
+
+fetch_or_stage_tarball() {
+  local tarball_name="$1"
+  if [[ -n "$LOCAL_BIN" ]]; then
+    if [[ ! -x "$LOCAL_BIN" ]]; then
+      echo "Local binary is not executable: $LOCAL_BIN" >&2
+      exit 1
+    fi
+    cp "$LOCAL_BIN" "${ASSET_ROOT}/rasklad"
+    local script_dir repo_root
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    repo_root="$(cd "${script_dir}/../.." && pwd)"
+    for f in LICENSE THIRD_PARTY_LICENSES.md; do
+      [[ -f "${repo_root}/${f}" ]] && cp "${repo_root}/${f}" "${ASSET_ROOT}/${f}"
+    done
+    [[ -f "${repo_root}/data/LICENSE-DATA" ]] && cp "${repo_root}/data/LICENSE-DATA" "${ASSET_ROOT}/LICENSE-DATA"
+  else
+    local base_url
+    if [[ "$VERSION" == "latest" ]]; then
+      base_url="https://github.com/${REPO}/releases/latest/download"
+    else
+      base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+    fi
+    echo "Downloading ${tarball_name} and SHA256SUMS.txt from ${base_url}..."
+    curl -fsSL "${base_url}/${tarball_name}" -o "${TMPDIR_WORK}/${tarball_name}"
+    curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${TMPDIR_WORK}/SHA256SUMS.txt"
+    echo "Verifying SHA-256 checksum..."
+    verify_sha256 "$TMPDIR_WORK" "$tarball_name"
+    tar -xzf "${TMPDIR_WORK}/${tarball_name}" -C "$ASSET_ROOT"
+  fi
+}
+
+# ============================================================================
+# macOS (Darwin) per-user installation (~/.local/bin + LaunchAgent)
+# ============================================================================
+if [[ "$OS_NAME" == "Darwin" ]]; then
+  ARCH_RAW="$(uname -m)"
+  case "$ARCH_RAW" in
+    arm64|x86_64) ;;
+    *) echo "Unsupported macOS architecture: $ARCH_RAW" >&2; exit 1 ;;
+  esac
+
+  fetch_or_stage_tarball "rasklad-macos-universal.tar.gz"
+
+  BIN_SRC="${ASSET_ROOT}/rasklad"
+  if [[ ! -x "$BIN_SRC" ]]; then
+    echo "Could not locate executable rasklad binary in macOS archive" >&2
+    exit 1
+  fi
+
+  PLIST_PATH="${HOME}/Library/LaunchAgents/io.github.kissabmi.rasklad.plist"
+  UID_NUM="$(id -u)"
+
+  # Cleanly stop any running LaunchAgent instance before replacing the binary.
+  if [[ -f "$PLIST_PATH" ]]; then
+    launchctl bootout "gui/${UID_NUM}" "$PLIST_PATH" 2>/dev/null || true
+  fi
+  if [[ -x "$USER_BIN" ]]; then
+    "$USER_BIN" stop 2>/dev/null || true
+  fi
+
+  mkdir -p "${HOME}/.local/bin" "${HOME}/.local/share/licenses/rasklad" "$USER_MANIFEST_DIR" "${HOME}/Library/LaunchAgents"
+  install -m 755 "$BIN_SRC" "$USER_BIN"
+  for lf in LICENSE LICENSE-DATA THIRD_PARTY_LICENSES.md; do
+    [[ -f "${ASSET_ROOT}/${lf}" ]] && install -m 644 "${ASSET_ROOT}/${lf}" "${HOME}/.local/share/licenses/rasklad/${lf}"
+  done
+
+  xml_escape() {
+    local s="$1"
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    printf '%s' "$s"
+  }
+  ESC_BIN="$(xml_escape "$USER_BIN")"
+
+  cat > "$PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.kissabmi.rasklad</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${ESC_BIN}</string>
+        <string>agent</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+EOF
+
+  cat > "$USER_MANIFEST" <<EOF
+INSTALL_OS=Darwin
+INSTALL_MODE=macos-user
+USER_BIN=${USER_BIN}
+LAUNCH_AGENT=${PLIST_PATH}
+EOF
+
+  if [[ "$ENABLE_SERVICES" == "1" ]]; then
+    launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
+  fi
+
+  echo "Installed rasklad (universal macOS binary) to ${USER_BIN}"
+  echo "LaunchAgent installed at ${PLIST_PATH}"
+  echo ""
+  echo "IMPORTANT — macOS permissions required:"
+  echo "  1. Open System Settings -> Privacy & Security -> Accessibility -> add ${USER_BIN}"
+  echo "  2. Open System Settings -> Privacy & Security -> Input Monitoring -> add ${USER_BIN}"
+  echo "  3. Ensure ~/.local/bin is in your PATH, then run: rasklad doctor"
+  echo "  Note: Release binaries are ad-hoc signed (not Apple-notarized). After upgrades,"
+  echo "  macOS may require toggling the Accessibility permission once."
+  exit 0
+fi
+
+# ============================================================================
+# Linux installation
+# ============================================================================
+if [[ "$OS_NAME" != "Linux" ]]; then
+  echo "Unsupported operating system: ${OS_NAME}" >&2
+  exit 1
+fi
 
 ARCH_RAW="$(uname -m)"
 case "$ARCH_RAW" in
@@ -75,48 +239,7 @@ if [[ "$MODE" == "helper" && -e /usr/bin/rasklad ]]; then
   exit 1
 fi
 
-TMPDIR_WORK="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_WORK"' EXIT
-
-TARBALL_NAME="rasklad-linux-${ARCH}.tar.gz"
-ASSET_ROOT="${TMPDIR_WORK}/unpacked"
-mkdir -p "$ASSET_ROOT"
-
-if [[ -n "$LOCAL_BIN" ]]; then
-  if [[ ! -x "$LOCAL_BIN" ]]; then
-    echo "Local binary is not executable: $LOCAL_BIN" >&2
-    exit 1
-  fi
-  cp "$LOCAL_BIN" "${ASSET_ROOT}/rasklad"
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-  for f in LICENSE THIRD_PARTY_LICENSES.md; do
-    [[ -f "${REPO_ROOT}/${f}" ]] && cp "${REPO_ROOT}/${f}" "${ASSET_ROOT}/${f}"
-  done
-  [[ -f "${REPO_ROOT}/data/LICENSE-DATA" ]] && cp "${REPO_ROOT}/data/LICENSE-DATA" "${ASSET_ROOT}/LICENSE-DATA"
-else
-  if [[ "$VERSION" == "latest" ]]; then
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
-  else
-    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-  fi
-  echo "Downloading ${TARBALL_NAME} and SHA256SUMS.txt from ${BASE_URL}..."
-  curl -fsSL "${BASE_URL}/${TARBALL_NAME}" -o "${TMPDIR_WORK}/${TARBALL_NAME}"
-  curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR_WORK}/SHA256SUMS.txt"
-
-  echo "Verifying SHA-256 checksum..."
-  (
-    cd "$TMPDIR_WORK"
-    EXPECTED="$(grep -E "  (\./)?${TARBALL_NAME}\$" SHA256SUMS.txt | head -n 1 || true)"
-    if [[ -z "$EXPECTED" ]]; then
-      echo "Checksum entry for ${TARBALL_NAME} missing from SHA256SUMS.txt" >&2
-      exit 1
-    fi
-    EXPECTED_HASH="$(printf '%s\n' "$EXPECTED" | awk '{print $1}')"
-    printf '%s  %s\n' "$EXPECTED_HASH" "$TARBALL_NAME" | sha256sum -c -
-  )
-  tar -xzf "${TMPDIR_WORK}/${TARBALL_NAME}" -C "$ASSET_ROOT"
-fi
+fetch_or_stage_tarball "rasklad-linux-${ARCH}.tar.gz"
 
 BIN_SRC="${ASSET_ROOT}/rasklad"
 if [[ ! -x "$BIN_SRC" ]]; then
@@ -127,7 +250,6 @@ if [[ -z "$BIN_SRC" || ! -x "$BIN_SRC" ]]; then
   exit 1
 fi
 
-# Escape path for systemd ExecStart="..." and desktop Exec="..." (handles spaces/quotes/backslashes).
 escape_quoted_path() {
   local p="$1"
   p="${p//\\/\\\\}"
@@ -145,8 +267,6 @@ install_user_agent() {
     [[ -f "${ASSET_ROOT}/${lf}" ]] && install -m 644 "${ASSET_ROOT}/${lf}" "${HOME}/.local/share/licenses/rasklad/${lf}"
   done
 
-  # Choose EXACTLY ONE autostart mechanism (systemd user unit preferred; XDG autostart only as fallback)
-  # so two agent instances never race at login.
   local autostart_mode="xdg"
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     autostart_mode="systemd-user"
@@ -192,6 +312,7 @@ EOF
   fi
 
   cat > "$USER_MANIFEST" <<EOF
+INSTALL_OS=Linux
 INSTALL_MODE=${MODE}
 USER_BIN=${bin_path}
 AUTOSTART_MODE=${autostart_mode}
@@ -211,7 +332,6 @@ else
   fi
   echo "Installing binary into /usr/local/bin and isolated rasklad-helper.service (requires sudo)..."
 
-  # Preserve existing CREATED_USER flag across upgrades; refuse to reuse a non-system user named `rasklad`.
   CREATED_USER="0"
   if [[ -f "$SYS_MANIFEST" ]]; then
     PREV_CREATED="$(grep -E '^CREATED_USER=' "$SYS_MANIFEST" | head -n 1 | cut -d= -f2 || true)"

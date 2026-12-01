@@ -1,0 +1,47 @@
+# Homebrew formula template — rendered with exact version and universal tarball SHA-256 during release.yml
+class Rasklad < Formula
+  desc "Lightweight cross-platform RU <-> EN automatic keyboard layout switcher"
+  homepage "https://github.com/kissabmi/rasklad"
+  url "https://github.com/kissabmi/rasklad/releases/download/v__VERSION__/rasklad-macos-universal.tar.gz"
+  version "__VERSION__"
+  sha256 "__MACOS_SHA256__"
+  license all_of: ["MIT", "CC-BY-SA-4.0"]
+
+  depends_on :macos
+
+  def install
+    bin.install "rasklad"
+    doc.install "LICENSE", "LICENSE-DATA", "THIRD_PARTY_LICENSES.md"
+  end
+
+  service do
+    run [opt_bin/"rasklad", "agent"]
+    keep_alive crashed: true
+    process_type :interactive
+    log_path var/"log/rasklad.log"
+    error_log_path var/"log/rasklad.err.log"
+  end
+
+  def caveats
+    <<~EOS
+      rasklad requires Accessibility and Input Monitoring permissions on macOS:
+        System Settings -> Privacy & Security -> Accessibility
+        System Settings -> Privacy & Security -> Input Monitoring
+      Add: #{opt_bin}/rasklad
+
+      Start background agent via Homebrew Services:
+        brew services start rasklad
+
+      Verify setup without prompting TCC dialogs:
+        rasklad doctor
+
+      Note: Release binaries are ad-hoc signed (not Apple-notarized).
+      After upgrades, macOS may require toggling the Accessibility entry once.
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/rasklad --version")
+    assert_match "привет", shell_output("#{bin}/rasklad doctor --test ghbdtn")
+  end
+end

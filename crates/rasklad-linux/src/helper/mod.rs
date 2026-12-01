@@ -370,7 +370,7 @@ impl HelperState {
         let new_seat = new_session.as_ref().map(|s| s.seat.clone());
         self.session = new_session;
         let active = self.session.as_ref().is_some_and(|s| s.active);
-        let locked = self.session.as_ref().map_or(true, |s| s.locked);
+        let locked = self.session.as_ref().is_none_or(|s| s.locked);
 
         if !self.should_capture_devices() || prev_seat != new_seat {
             self.abort_hold_passthrough(false);
@@ -1212,7 +1212,7 @@ impl HelperState {
             grabbed_keyboards: self.keyboards.iter().map(|k| k.name.clone()).collect(),
             busy_keyboards: self.busy_keyboards.clone(),
             session_active: self.session.as_ref().is_some_and(|s| s.active),
-            session_locked: self.session.as_ref().map_or(true, |s| s.locked),
+            session_locked: self.session.as_ref().is_none_or(|s| s.locked),
         }
     }
 }

@@ -1,5 +1,7 @@
 use crate::config::RaskladConfig;
-use crate::keymap::{decode_strokes, is_cyrillic_letter, KeyStroke, Layout};
+use crate::keymap::{
+    decode_strokes_with_variant, is_cyrillic_letter, KeyStroke, Layout, RuVariant,
+};
 use crate::model::LanguageModels;
 use std::collections::HashSet;
 
@@ -91,11 +93,34 @@ const CONTRACTIONS: &[&str] = &[
     "o'clock",
 ];
 
-/// Evaluate a recorded word's physical keystrokes in `current_layout`.
+/// Evaluate a recorded word's physical keystrokes in `current_layout` (PC Russian variant).
 /// `capslock_at_trigger` reflects the live CapsLock state when the delimiter was pressed.
 pub fn classify(
     strokes: &[KeyStroke],
     current_layout: Layout,
+    capslock_at_trigger: bool,
+    config: &RaskladConfig,
+    persistent_ignore: &HashSet<String>,
+    session_ignore: &HashSet<String>,
+) -> Decision {
+    classify_with_variant(
+        strokes,
+        current_layout,
+        RuVariant::RussianPc,
+        capslock_at_trigger,
+        config,
+        persistent_ignore,
+        session_ignore,
+    )
+}
+
+/// Evaluate a recorded word's physical keystrokes using the active Russian layout variant
+/// (`RussianPc` for Linux/Windows/macOS `RussianWin`, `RussianApple` for macOS `Russian`).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_with_variant(
+    strokes: &[KeyStroke],
+    current_layout: Layout,
+    ru_variant: RuVariant,
     capslock_at_trigger: bool,
     config: &RaskladConfig,
     persistent_ignore: &HashSet<String>,
@@ -106,7 +131,7 @@ pub fn classify(
     }
 
     let models = LanguageModels::global();
-    let source_raw = decode_strokes(strokes, current_layout);
+    let source_raw = decode_strokes_with_variant(strokes, current_layout, ru_variant);
     let source_lower = source_raw.to_lowercase();
 
     if persistent_ignore.contains(&source_lower) || session_ignore.contains(&source_lower) {
@@ -114,7 +139,7 @@ pub fn classify(
     }
 
     let target_layout = current_layout.opposite();
-    let target_raw = decode_strokes(strokes, target_layout);
+    let target_raw = decode_strokes_with_variant(strokes, target_layout, ru_variant);
     let target_lower = target_raw.to_lowercase();
 
     if persistent_ignore.contains(&target_lower) || session_ignore.contains(&target_lower) {
@@ -137,11 +162,11 @@ pub fn classify(
         // Split off leading/trailing punctuation that is NOT a letter in EITHER layout
         // (e.g. `!`, `?`, `/`, `Shift+7`, `(`, `)`, `"`, so `беру` (`KEY_COMMA`='б') is never
         // mistaken for `,the`, while `ltkf&` -> `дела?` and `ghbdtn/` -> `привет.` work cleanly).
-        let (lead, end) = neutral_punct_bounds(strokes, current_layout, target_layout);
+        let (lead, end) = neutral_punct_bounds(strokes, current_layout, target_layout, ru_variant);
         if end > lead {
             let core_strokes = &strokes[lead..end];
-            let src_core = decode_strokes(core_strokes, current_layout);
-            let dst_core = decode_strokes(core_strokes, target_layout);
+            let src_core = decode_strokes_with_variant(core_strokes, current_layout, ru_variant);
+            let dst_core = decode_strokes_with_variant(core_strokes, target_layout, ru_variant);
             let src_core_lower = src_core.to_lowercase();
             let dst_core_lower = dst_core.to_lowercase();
 
@@ -163,11 +188,13 @@ pub fn classify(
                         lead,
                         end,
                         target_layout,
+                        ru_variant,
                         capslock_at_trigger,
                         config,
                         models,
                     );
-                    let final_text = decode_strokes(&final_strokes, target_layout);
+                    let final_text =
+                        decode_strokes_with_variant(&final_strokes, target_layout, ru_variant);
                     return Decision::SwitchLayout {
                         target_layout,
                         replacement_text: final_text,
@@ -181,18 +208,20 @@ pub fn classify(
     }
 
     // 3. Even when layout stays the same, check accidental Double-Caps or Inverted CapsLock.
-    let (lead, end) = target_punct_bounds(strokes, current_layout);
+    let (lead, end) = target_punct_bounds(strokes, current_layout, ru_variant);
     if end > lead {
         if let Some((fixed_strokes, toggle_capslock, reason)) = try_in_place_case_fix(
             strokes,
             lead,
             end,
             current_layout,
+            ru_variant,
             capslock_at_trigger,
             config,
             models,
         ) {
-            let replacement_text = decode_strokes(&fixed_strokes, current_layout);
+            let replacement_text =
+                decode_strokes_with_variant(&fixed_strokes, current_layout, ru_variant);
             return Decision::FixCase {
                 replacement_text,
                 replacement_strokes: fixed_strokes,
@@ -302,13 +331,16 @@ fn neutral_punct_bounds(
     strokes: &[KeyStroke],
     src_layout: Layout,
     dst_layout: Layout,
+    ru_variant: RuVariant,
 ) -> (usize, usize) {
     let is_neutral_punct = |s: KeyStroke| -> bool {
-        if s.key.is_letter_in(src_layout) || s.key.is_letter_in(dst_layout) {
+        if s.key.is_letter_in_variant(src_layout, ru_variant)
+            || s.key.is_letter_in_variant(dst_layout, ru_variant)
+        {
             return false;
         }
         matches!(
-            s.to_char(dst_layout),
+            s.to_char_with_variant(dst_layout, ru_variant),
             Some(
                 '!' | '?'
                     | '.'
@@ -341,13 +373,17 @@ fn neutral_punct_bounds(
 }
 
 /// Find `(lead, end)` slice bounds excluding leading/trailing punctuation in `layout`.
-fn target_punct_bounds(strokes: &[KeyStroke], layout: Layout) -> (usize, usize) {
+fn target_punct_bounds(
+    strokes: &[KeyStroke],
+    layout: Layout,
+    ru_variant: RuVariant,
+) -> (usize, usize) {
     let is_target_punct = |s: KeyStroke| -> bool {
-        if s.key.is_letter_in(layout) {
+        if s.key.is_letter_in_variant(layout, ru_variant) {
             return false;
         }
         matches!(
-            s.to_char(layout),
+            s.to_char_with_variant(layout, ru_variant),
             Some(
                 '!' | '?'
                     | '.'
@@ -595,11 +631,13 @@ fn classify_hyphenated(
 
 /// Apply Double-Caps (`ПРивет` -> `Привет`) or Inverted CapsLock (`пРИВЕТ` -> `Привет`) fixes
 /// after deciding to switch layout, returning `(updated_strokes, toggle_capslock)`.
+#[allow(clippy::too_many_arguments)]
 fn apply_case_fixes_to_strokes(
     strokes: &[KeyStroke],
     lead: usize,
     end: usize,
     target_layout: Layout,
+    ru_variant: RuVariant,
     capslock_at_trigger: bool,
     config: &RaskladConfig,
     models: &LanguageModels,
@@ -609,6 +647,7 @@ fn apply_case_fixes_to_strokes(
         lead,
         end,
         target_layout,
+        ru_variant,
         capslock_at_trigger,
         config,
         models,
@@ -619,17 +658,19 @@ fn apply_case_fixes_to_strokes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_in_place_case_fix(
     strokes: &[KeyStroke],
     lead: usize,
     end: usize,
     layout: Layout,
+    ru_variant: RuVariant,
     capslock_at_trigger: bool,
     config: &RaskladConfig,
     models: &LanguageModels,
 ) -> Option<(Vec<KeyStroke>, bool, DecisionReason)> {
     let core = &strokes[lead..end];
-    let text = decode_strokes(core, layout);
+    let text = decode_strokes_with_variant(core, layout, ru_variant);
     let chars: Vec<char> = text.chars().collect();
     if chars.len() < 3 || !chars.iter().all(|&c| is_letter_for(c, layout)) {
         return None;
@@ -653,7 +694,7 @@ fn try_in_place_case_fix(
             let toggle_caps = capslock_at_trigger;
             let mut out = strokes.to_vec();
             for (idx, s) in out[lead..end].iter_mut().enumerate() {
-                *s = s.with_letter_case(layout, idx == 0, false);
+                *s = s.with_letter_case_with_variant(layout, idx == 0, false, ru_variant);
             }
             return Some((out, toggle_caps, DecisionReason::InvertedCapsLockFix));
         }
@@ -668,7 +709,12 @@ fn try_in_place_case_fix(
         let allowed_len = chars.len() >= 4 || (chars.len() == 3 && dict_w >= 700);
         if allowed_len && dict_w >= 250 {
             let mut out = strokes.to_vec();
-            out[lead + 1] = out[lead + 1].with_letter_case(layout, false, capslock_at_trigger);
+            out[lead + 1] = out[lead + 1].with_letter_case_with_variant(
+                layout,
+                false,
+                capslock_at_trigger,
+                ru_variant,
+            );
             return Some((out, false, DecisionReason::DoubleCapsFix));
         }
     }

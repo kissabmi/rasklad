@@ -5,14 +5,15 @@ members = [
     "crates/rasklad-ipc",
     "crates/rasklad-linux",
     "crates/rasklad-windows",
+    "crates/rasklad-macos",
     "crates/rasklad-cli",
     "tools/model-compiler",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/kissabmi/rasklad"
 homepage = "https://github.com/kissabmi/rasklad"

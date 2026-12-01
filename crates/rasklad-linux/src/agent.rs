@@ -61,6 +61,7 @@ pub fn run_agent(opts: AgentOptions) -> Result<(), String> {
         can_hold_enter: false,
         total_corrections: 0,
         degraded_reason: caps.degraded_reason.clone(),
+        layout_source_id: None,
     }));
 
     // Bind private control socket (refusing to clobber an already running agent!).

@@ -185,9 +185,53 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-macos:
+    name: Build macOS (Universal arm64 + x86_64 .tar.gz)
+    needs: verify-version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build universal binary (arm64 + x86_64) and ad-hoc sign after lipo
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin -p rasklad
+          cargo build --release --locked --target x86_64-apple-darwin -p rasklad
+          mkdir -p dist stage
+          lipo -create \
+            target/aarch64-apple-darwin/release/rasklad \
+            target/x86_64-apple-darwin/release/rasklad \
+            -output stage/rasklad
+          chmod 755 stage/rasklad
+          codesign --force --sign - stage/rasklad
+          codesign --verify --verbose=2 stage/rasklad
+          lipo -archs stage/rasklad
+          otool -L stage/rasklad
+
+      - name: Package universal tarball with licenses & LaunchAgent template
+        run: |
+          install -m 644 LICENSE THIRD_PARTY_LICENSES.md stage/
+          install -m 644 data/LICENSE-DATA stage/LICENSE-DATA
+          cp -r packaging/macos stage/
+          tar -czf dist/rasklad-macos-universal.tar.gz -C stage .
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [verify-version, build-linux-x86_64, build-linux-aarch64, build-windows]
+    needs: [verify-version, build-linux-x86_64, build-linux-aarch64, build-windows, build-macos]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -202,7 +246,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Attach versioned scripts, licenses, rendered WinGet manifest, and verify SHA256SUMS.txt
+      - name: Attach scripts, licenses, rendered WinGet & Homebrew manifests, and verify SHA256SUMS.txt
         env:
           VER: ${{ needs.verify-version.outputs.version }}
         run: |
@@ -218,19 +262,25 @@ jobs:
           sed -e "s/__VERSION__/${VER}/g" -e "s/__MSI_SHA256__/${MSI_SHA}/g" \
             packaging/winget/kissabmi.rasklad.yaml.tmpl > artifacts/kissabmi.rasklad.yaml
 
-          # Verify no unexpected debug artifacts (e.g. .wixpdb) leaked into artifacts/
+          MAC_FILE="artifacts/rasklad-macos-universal.tar.gz"
+          test -f "${MAC_FILE}"
+          MAC_SHA="$(sha256sum "${MAC_FILE}" | awk '{print $1}')"
+          sed -e "s/__VERSION__/${VER}/g" -e "s/__MACOS_SHA256__/${MAC_SHA}/g" \
+            packaging/homebrew/rasklad.rb.tmpl > artifacts/rasklad.rb
+
           if find artifacts -name '*.wixpdb' | grep -q .; then
             echo "Unexpected .wixpdb file found in release artifacts!" >&2
             exit 1
           fi
 
-          # Verify every required core artifact exists
           for req in \
             "rasklad-linux-x86_64.tar.gz" \
             "rasklad-linux-aarch64.tar.gz" \
             "rasklad-windows-x86_64.zip" \
             "rasklad-windows-aarch64.zip" \
             "rasklad-${VER}-x86_64.msi" \
+            "rasklad-macos-universal.tar.gz" \
+            "rasklad.rb" \
             "install.sh" \
             "uninstall.sh" \
             "install.ps1" \
