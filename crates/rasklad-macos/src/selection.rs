@@ -57,6 +57,10 @@ fn snapshot_pasteboard_main() -> PasteboardSnapshot {
     }
 }
 
+fn current_change_count_main() -> isize {
+    NSPasteboard::generalPasteboard().changeCount()
+}
+
 /// Atomically verify expected `changeCount` and write `text` in a single main-thread step.
 fn write_pasteboard_if_count_main(expected_count: isize, text: &str) -> Result<isize, String> {
     let pb = NSPasteboard::generalPasteboard();
@@ -69,6 +73,14 @@ fn write_pasteboard_if_count_main(expected_count: isize, text: &str) -> Result<i
         return Err("NSPasteboard setString_forType returned false".into());
     }
     Ok(pb.changeCount())
+}
+
+/// Atomically verify expected `changeCount` and clear the pasteboard back to empty.
+fn clear_pasteboard_if_count_main(expected_count: isize) {
+    let pb = NSPasteboard::generalPasteboard();
+    if pb.changeCount() == expected_count {
+        pb.clearContents();
+    }
 }
 
 fn inspect_pasteboard_types(pb: &NSPasteboard) -> (bool, bool) {
@@ -183,11 +195,14 @@ pub fn convert_selected_text(
         write_pasteboard_if_count_main(expected_copy_count, &converted_clone)
     })??;
 
-    // Re-verify target + selection right before Cmd+V.
+    // Re-verify target, selection, AND clipboard ownership (`changeCount`) right before Cmd+V!
     let live_before_paste = verify_allowed_target(broker, config, Some(&focus_before))?;
     if read_ax_selected_text(&live_before_paste).as_deref() != Some(ax_selected.as_str()) {
         restore_atomically(broker, our_change_count, &snap_before);
         return Err("selection changed before Cmd+V; aborted".into());
+    }
+    if broker.run_sync(current_change_count_main)? != our_change_count {
+        return Err("clipboard changed concurrently before Cmd+V; aborted".into());
     }
 
     if !send_cmd_copy_or_paste(false) {
@@ -196,7 +211,7 @@ pub fn convert_selected_text(
     }
 
     // Wait up to 250 ms for target app to consume the paste (observed via AXSelectedText change)
-    // before restoring previous plain text atomically — never clobbering an in-flight paste!
+    // before restoring previous plain text (or clearing originally empty clipboard) atomically.
     let paste_deadline = Instant::now() + Duration::from_millis(250);
     let mut paste_confirmed = false;
     while Instant::now() < paste_deadline {
@@ -210,8 +225,9 @@ pub fn convert_selected_text(
             break;
         }
     }
-    if paste_confirmed {
-        restore_atomically(broker, our_change_count, &snap_before);
+    restore_atomically(broker, our_change_count, &snap_before);
+    if !paste_confirmed {
+        return Err("target application did not confirm paste within timeout".into());
     }
 
     Ok(converted)
@@ -255,11 +271,17 @@ fn restore_atomically(
     if !before.restorable {
         return;
     }
-    let Some(ref orig) = before.plain_text else {
-        return;
-    };
-    let text = orig.clone();
-    let _ = broker.run_sync(move || {
-        let _ = write_pasteboard_if_count_main(expected_change_count, &text);
-    });
+    match before.plain_text {
+        Some(ref orig) => {
+            let text = orig.clone();
+            let _ = broker.run_sync(move || {
+                let _ = write_pasteboard_if_count_main(expected_change_count, &text);
+            });
+        }
+        None => {
+            let _ = broker.run_sync(move || {
+                clear_pasteboard_if_count_main(expected_change_count);
+            });
+        }
+    }
 }

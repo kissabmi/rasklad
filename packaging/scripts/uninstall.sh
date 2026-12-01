@@ -31,8 +31,19 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
       launchctl bootout "gui/${UID_NUM}" "$PLIST_PATH" 2>/dev/null || true
       rm -f "$PLIST_PATH"
     fi
+
+    # Detect whether an external (e.g. Homebrew) rasklad agent is currently running so we
+    # never stop it over the shared control socket or remove its live agent.lock directory!
+    EXTERNAL_AGENT="0"
+    while IFS= read -r proc_args; do
+      case "$proc_args" in
+        "${HOME}/.local/bin/rasklad "*|"${HOME}/.local/bin/rasklad") ;;
+        *"/rasklad agent"*|"rasklad agent"*) EXTERNAL_AGENT="1" ;;
+      esac
+    done < <(ps -Ao args= 2>/dev/null || true)
+
     U_BIN="$(read_kv "$USER_MANIFEST" USER_BIN)"
-    if [[ "$U_BIN" == "${HOME}/.local/bin/rasklad" && -x "$U_BIN" ]]; then
+    if [[ "$EXTERNAL_AGENT" == "0" && "$U_BIN" == "${HOME}/.local/bin/rasklad" && -x "$U_BIN" ]]; then
       "$U_BIN" stop 2>/dev/null || true
     fi
     if [[ "$U_BIN" == "${HOME}/.local/bin/rasklad" ]]; then
@@ -40,7 +51,11 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
     fi
     rm -rf "${HOME}/.local/share/rasklad"
     rm -rf "${HOME}/.local/share/licenses/rasklad"
-    rm -rf "${HOME}/Library/Caches/rasklad"
+    if [[ "$EXTERNAL_AGENT" == "0" ]]; then
+      rm -rf "${HOME}/Library/Caches/rasklad"
+    else
+      echo "Detected another running rasklad agent (e.g. Homebrew); preserved ~/Library/Caches/rasklad."
+    fi
   else
     echo "No script-installed rasklad manifest found at ${USER_MANIFEST}."
     echo "If installed via Homebrew, uninstall with: brew services stop rasklad && brew uninstall rasklad"

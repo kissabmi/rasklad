@@ -50,7 +50,7 @@ impl MacFocusSnapshot {
         if self.pid <= 0 || self.pid != other.pid || self.bundle_id != other.bundle_id {
             return false;
         }
-        let (Some(ref e1), Some(ref e2)) = (self.element, other.element) else {
+        let (Some(ref e1), Some(ref e2)) = (&self.element, &other.element) else {
             return false;
         };
         if !e1.cf_equal(e2) {

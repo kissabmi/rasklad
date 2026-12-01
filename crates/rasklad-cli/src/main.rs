@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand};
+#[cfg(not(target_os = "macos"))]
+use rasklad_core::RuVariant;
 use rasklad_core::{
     classify_with_variant, encode_text_as_strokes_with_variant, Decision, Layout, RaskladConfig,
-    RuVariant,
 };
 use rasklad_ipc::{AgentStatus, ControlRequest, ControlResponse};
 #[cfg(target_os = "linux")]

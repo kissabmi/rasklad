@@ -263,6 +263,13 @@ fn run_worker_loop(
                     }
                 }
                 ControlRequest::ConvertSelection => {
+                    if msg
+                        .cancelled
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+                    {
+                        continue;
+                    }
                     let res =
                         convert_selected_text(&broker, engine.config(), engine.ru_variant(), None);
                     if let Some(reply_tx) = msg.reply {
@@ -393,10 +400,16 @@ fn run_worker_loop(
                                     Some(&live_focus),
                                 );
                             }
-                            EngineAction::Replace(_) | EngineAction::Undo(_) => {
-                                // Unheld event cannot perform replacement/Undo -> roll back Engine
+                            EngineAction::Replace(_) => {
+                                // Unheld event cannot perform replacement -> roll back Engine
                                 // immediately so layout, counter, and Undo snapshot stay exact!
                                 engine.rollback_unconfirmed_replacement(layout_before);
+                                undo_armed = false;
+                            }
+                            EngineAction::Undo(_) => {
+                                // Unheld event cannot perform Undo -> restore layout & undo ignore learning
+                                // WITHOUT decrementing total_corrections!
+                                engine.rollback_unconfirmed_undo(layout_before, false);
                                 undo_armed = false;
                             }
                         }
@@ -550,6 +563,11 @@ fn handle_held_action(
         }
         let (pid, bundle) = broker.frontmost_app().ok()?;
         let live = probe_focus_ax(pid, bundle);
+        // Re-check epoch & Secure Input AFTER potentially blocking main-thread/AX calls so
+        // an in-field mouse click that moved the caret during AX IPC always aborts Backspace!
+        if !hold_still_active() || is_secure_input_enabled() {
+            return None;
+        }
         if !expected_focus.same_target(&live) {
             return None;
         }
@@ -630,14 +648,14 @@ fn handle_held_action(
                     layout_ok = switched_source_id.is_some();
                 }
 
-                // Re-verify epoch, live target (`CFEqual`), no unexpected selection, AND clear modifiers
-                // AFTER AX/TIS right before the first Backspace!
+                // Re-verify epoch, live target (`CFEqual`), confirmed empty AX selection (fail-closed!),
+                // clear modifiers, AND final epoch check right before the first Backspace!
                 if layout_ok {
                     if let Some(live_now) = verify_target_live(true) {
                         let mods_clear =
                             (tap_shared.live_flags.load(Ordering::Acquire) & blocking_mods) == 0;
-                        let no_selection = has_non_empty_ax_selection(&live_now) != Some(true);
-                        if mods_clear && no_selection {
+                        let no_selection = has_non_empty_ax_selection(&live_now) == Some(false);
+                        if mods_clear && no_selection && hold_still_active() {
                             let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
                             applied =
                                 send_replacement(plan.backspaces, &plan.replacement_text, trig_kc);
@@ -693,7 +711,18 @@ fn handle_held_action(
             let expected_src_before = active_src.source_id().map(String::from);
             let mut switched_source_id: Option<String> = None;
 
+            // Verify live TIS ID matches our expected source BEFORE switching back!
+            let tis_matches_before = expected_src_before.as_deref().is_some_and(|exp_id| {
+                broker
+                    .run_sync(current_input_source_main)
+                    .ok()
+                    .and_then(|s| s.source_id().map(String::from))
+                    .as_deref()
+                    == Some(exp_id)
+            });
+
             if !plan.toggle_capslock
+                && tis_matches_before
                 && verify_target_live(true).is_some()
                 && wait_for_modifiers_clear(
                     &tap_shared.live_flags,
@@ -716,8 +745,8 @@ fn handle_held_action(
                     if let Some(live_now) = verify_target_live(true) {
                         let mods_clear =
                             (tap_shared.live_flags.load(Ordering::Acquire) & blocking_mods) == 0;
-                        let no_selection = has_non_empty_ax_selection(&live_now) != Some(true);
-                        if mods_clear && no_selection {
+                        let no_selection = has_non_empty_ax_selection(&live_now) == Some(false);
+                        if mods_clear && no_selection && hold_still_active() {
                             let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
                             applied =
                                 send_replacement(plan.backspaces, &plan.restore_text, trig_kc);
@@ -738,7 +767,7 @@ fn handle_held_action(
                         *active_src = real_src;
                     }
                 }
-                engine.set_layout(layout_before, false);
+                engine.rollback_unconfirmed_undo(layout_before, false);
                 let same = verify_target_live(false).is_some();
                 // Restore swallowed Backspace ONLY to the same verified target!
                 if same && trigger_kc == KVK_BACKSPACE {
@@ -798,10 +827,12 @@ fn close_hold_passthrough(
     );
 }
 
-/// Safely close a hold without dropping keys between the last pop and tap release:
-/// 1. Tell tap to stop queueing additional keys for `hold_id` (`begin_closing_hold`).
-/// 2. Drain remaining queued keys belonging strictly to `hold_id` (replaying ONLY if `same_target`).
-/// 3. Release `active_hold_id` via CAS (`finish_replay(hold_id)`).
+/// Safely close a hold without dropping or reordering keys between the last pop and tap release:
+/// 1. Perform initial FIFO drain while tap still queues incoming keys for `hold_id`.
+/// 2. Mark `closing_hold_id = hold_id` (`SeqCst`) and wait (<= 2 ms) for any in-flight `tap_callback`
+///    to finish pushing into `queue_tx`.
+/// 3. Drain any final tail keys (and drop any stale `< hold_id` entries so queue head never stalls).
+/// 4. Release `active_hold_id` and `closing_hold_id` via CAS (`finish_replay(hold_id)`).
 fn finish_hold_drain(
     hold_id: u64,
     same_target: bool,
@@ -810,12 +841,17 @@ fn finish_hold_drain(
     engine: &mut Engine,
     drop_enter: bool,
 ) {
-    tap_shared.begin_closing_hold(hold_id);
     if same_target {
         drain_queued_and_replay_safe(consumers, hold_id, engine, drop_enter);
     } else {
         drain_queued_discard_for(consumers, hold_id);
         engine.clear_all_buffers();
+    }
+    tap_shared.begin_closing_hold(hold_id);
+    if same_target {
+        drain_queued_and_replay_safe(consumers, hold_id, engine, drop_enter);
+    } else {
+        drain_queued_discard_for(consumers, hold_id);
     }
     tap_shared.finish_replay(hold_id);
 }
@@ -826,7 +862,7 @@ fn drain_queued_discard_all(consumers: &mut TapConsumers) {
 
 fn drain_queued_discard_for(consumers: &mut TapConsumers, hold_id: u64) {
     while let Ok(q) = consumers.queue_rx.peek() {
-        if q.hold_id != hold_id {
+        if q.hold_id > hold_id {
             break;
         }
         let _ = consumers.queue_rx.pop();
@@ -841,7 +877,12 @@ fn drain_queued_and_replay_safe(
 ) {
     let mut batch: Vec<QueuedMacKey> = Vec::new();
     while let Ok(q) = consumers.queue_rx.peek() {
-        if q.hold_id != hold_id {
+        if q.hold_id < hold_id {
+            // Discard any stale orphaned entry from an older closed/timed-out hold so head never stalls.
+            let _ = consumers.queue_rx.pop();
+            continue;
+        }
+        if q.hold_id > hold_id {
             break;
         }
         if let Ok(item) = consumers.queue_rx.pop() {
@@ -865,8 +906,10 @@ fn drain_queued_and_replay_safe(
         } else {
             engine.on_key_up(key, now)
         };
-        if matches!(act, EngineAction::Replace(_) | EngineAction::Undo(_)) {
-            engine.rollback_unconfirmed_replacement(layout_before);
+        match act {
+            EngineAction::Replace(_) => engine.rollback_unconfirmed_replacement(layout_before),
+            EngineAction::Undo(_) => engine.rollback_unconfirmed_undo(layout_before, false),
+            EngineAction::Pass | EngineAction::ConvertSelection => {}
         }
     }
 }

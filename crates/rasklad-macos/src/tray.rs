@@ -90,7 +90,7 @@ impl MainThreadBroker {
         if guard.closed {
             return Err("main thread broker is closed".into());
         }
-        let Some(ref src) = guard.source else {
+        let Some(src_ptr) = guard.source.as_ref().map(|src| src.as_mut_ptr()) else {
             return Err("main thread run loop not active".into());
         };
         let rl = guard.main_rl as CFRunLoopRef;
@@ -99,7 +99,7 @@ impl MainThreadBroker {
         }
         guard.queue.push_back(Box::new(f));
         unsafe {
-            CFRunLoopSourceSignal(src.as_mut_ptr());
+            CFRunLoopSourceSignal(src_ptr);
             CFRunLoopWakeUp(rl);
         }
         Ok(())
@@ -155,6 +155,7 @@ define_class!(
             let _ = self.ivars().ctrl_tx.send(ControlMessage {
                 request: ControlRequest::TogglePaused,
                 reply: None,
+                cancelled: None,
             });
         }
 
@@ -163,6 +164,7 @@ define_class!(
             let _ = self.ivars().ctrl_tx.send(ControlMessage {
                 request: ControlRequest::ConvertSelection,
                 reply: None,
+                cancelled: None,
             });
         }
 
@@ -171,6 +173,7 @@ define_class!(
             let _ = self.ivars().ctrl_tx.send(ControlMessage {
                 request: ControlRequest::IgnoreActiveApp,
                 reply: None,
+                cancelled: None,
             });
         }
 
@@ -188,6 +191,7 @@ define_class!(
             let _ = self.ivars().ctrl_tx.send(ControlMessage {
                 request: ControlRequest::Shutdown,
                 reply: None,
+                cancelled: None,
             });
         }
     }

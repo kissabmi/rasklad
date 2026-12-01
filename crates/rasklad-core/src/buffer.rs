@@ -75,6 +75,9 @@ pub struct Engine {
     shift_tap_armed: Option<PhysicalKey>,
     last_shift_tap: Option<(PhysicalKey, Instant)>,
     total_corrections: u64,
+    /// Tracks a word newly promoted to persistent ignore by the most recent `try_build_undo`
+    /// so `rollback_unconfirmed_undo` can cleanly revert premature learning.
+    last_undo_added_persistent: Option<String>,
 }
 
 impl Engine {
@@ -99,6 +102,7 @@ impl Engine {
             shift_tap_armed: None,
             last_shift_tap: None,
             total_corrections: 0,
+            last_undo_added_persistent: None,
         }
     }
 
@@ -236,6 +240,28 @@ impl Engine {
         self.layout = layout_before;
         self.total_corrections = self.total_corrections.saturating_sub(1);
         self.clear_all_buffers();
+    }
+
+    /// Roll back an unconfirmed Undo (e.g. unheld key, TIS mismatch, or aborted injection):
+    /// restores `layout_before` and reverts premature session/persistent ignore learning WITHOUT
+    /// decrementing `total_corrections`.
+    pub fn rollback_unconfirmed_undo(&mut self, layout_before: Layout, restore_snapshot: bool) {
+        self.layout = layout_before;
+        if let Some(word) = self.last_undo_added_persistent.take() {
+            self.persistent_ignore.remove(&word);
+            self.config
+                .ignore_words
+                .retain(|w| !w.eq_ignore_ascii_case(&word));
+        }
+        self.undo.rollback_last_taken(restore_snapshot);
+        if !restore_snapshot {
+            self.buffer.clear();
+            self.buffer_overflowed = false;
+            self.last_word.clear();
+            self.last_word_had_space = false;
+            self.shift_tap_armed = None;
+            self.last_shift_tap = None;
+        }
     }
 
     #[inline]
@@ -590,8 +616,14 @@ impl Engine {
             is_immediate_backspace,
             self.config.auto_learn_on_undo,
         )?;
+        self.last_undo_added_persistent = None;
         let persist_ignore_word = if should_persist {
-            self.add_persistent_ignore(&snap.original_word_lower);
+            let norm = snap.original_word_lower.trim().to_lowercase();
+            let already_persistent = self.persistent_ignore.contains(&norm);
+            self.add_persistent_ignore(&norm);
+            if !already_persistent && !norm.is_empty() {
+                self.last_undo_added_persistent = Some(norm.clone());
+            }
             Some(snap.original_word_lower.clone())
         } else {
             None
@@ -612,5 +644,50 @@ impl Engine {
             toggle_capslock: snap.toggled_capslock,
             persist_ignore_word,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_unconfirmed_undo_preserves_counter_and_reverts_ignore_learning() {
+        let cfg = RaskladConfig {
+            strict_password_guard: false,
+            ..Default::default()
+        };
+        let mut engine = Engine::new(cfg, Layout::En, false);
+        engine.seed_prior_undo_words(["ghbdtn".to_string()]);
+        engine.set_focus(Some("notes"), FieldState::EditableNormal);
+        let now = Instant::now();
+        let plain = ModifierState::default();
+
+        for key in [
+            PhysicalKey::G,
+            PhysicalKey::H,
+            PhysicalKey::B,
+            PhysicalKey::D,
+            PhysicalKey::T,
+            PhysicalKey::N,
+        ] {
+            assert_eq!(engine.on_key_down(key, plain, now), EngineAction::Pass);
+        }
+        let act = engine.on_key_down(PhysicalKey::Space, plain, now);
+        assert!(matches!(act, EngineAction::Replace(_)));
+        assert_eq!(engine.layout(), Layout::Ru);
+        assert_eq!(engine.total_corrections(), 1);
+
+        // Trigger immediate Backspace Undo, then roll it back as unconfirmed!
+        let layout_before_undo = engine.layout();
+        let undo_act = engine.on_key_down(PhysicalKey::Backspace, plain, now);
+        assert!(matches!(undo_act, EngineAction::Undo(_)));
+        engine.rollback_unconfirmed_undo(layout_before_undo, false);
+
+        assert_eq!(engine.layout(), Layout::Ru);
+        assert_eq!(engine.total_corrections(), 1);
+        assert!(!engine.config().ignore_words.iter().any(|w| w == "ghbdtn"));
+        assert!(!engine.undo.is_session_ignored("ghbdtn"));
+        assert_eq!(engine.undo_once_words(), vec!["ghbdtn".to_string()]);
     }
 }

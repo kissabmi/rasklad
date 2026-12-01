@@ -14,16 +14,18 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// Envelope delivered from IPC server -> worker, with optional reply channel for actions
-/// whose actual result must be reported back to the CLI (`ConvertSelection`, etc.).
+/// Envelope delivered from IPC server -> worker, with optional reply & cancellation channel for
+/// actions whose actual result must be reported back to the CLI (`ConvertSelection`, etc.).
 pub struct ControlMessage {
     pub request: ControlRequest,
     pub reply: Option<SyncSender<ControlResponse>>,
+    pub cancelled: Option<Arc<AtomicBool>>,
 }
 
 /// Guard keeping the exclusive single-instance `flock` alive for the lifetime of the agent.
@@ -70,7 +72,14 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
             meta.uid()
         ));
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let rc = unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o700) };
+    if rc != 0 {
+        return Err(format!(
+            "fchmod(0700) failed on {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
     Ok(())
 }
 
@@ -153,10 +162,12 @@ fn handle_client(
             }
             ControlRequest::ConvertSelection => {
                 let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
+                let cancelled = Arc::new(AtomicBool::new(false));
                 if tx
                     .send(ControlMessage {
                         request: ControlRequest::ConvertSelection,
                         reply: Some(reply_tx),
+                        cancelled: Some(Arc::clone(&cancelled)),
                     })
                     .is_err()
                 {
@@ -164,11 +175,15 @@ fn handle_client(
                         message: "agent worker is no longer running".into(),
                     }
                 } else {
-                    reply_rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap_or_else(|_| ControlResponse::Error {
-                            message: "timed out waiting for selection conversion".into(),
-                        })
+                    match reply_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            cancelled.store(true, Ordering::Release);
+                            ControlResponse::Error {
+                                message: "timed out waiting for selection conversion".into(),
+                            }
+                        }
+                    }
                 }
             }
             other => {
@@ -176,6 +191,7 @@ fn handle_client(
                 match tx.send(ControlMessage {
                     request: other,
                     reply: None,
+                    cancelled: None,
                 }) {
                     Ok(()) => ControlResponse::Ok { message: msg },
                     Err(_) => ControlResponse::Error {

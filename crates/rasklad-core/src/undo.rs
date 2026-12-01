@@ -15,10 +15,19 @@ pub struct UndoSnapshot {
     pub created_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct UndoTakeRollback {
+    snapshot: UndoSnapshot,
+    word_lower: String,
+    was_session_ignored: bool,
+    prev_undo_count: Option<u8>,
+}
+
 /// Manages single-step Undo and automatic ignore-list learning on repeated reverts.
 #[derive(Debug)]
 pub struct UndoManager {
     last: Option<UndoSnapshot>,
+    last_taken: Option<UndoTakeRollback>,
     session_ignored: HashSet<String>,
     undo_counts: HashMap<String, u8>,
     immediate_window: Duration,
@@ -34,6 +43,7 @@ impl UndoManager {
     pub fn new(immediate_window: Duration) -> Self {
         Self {
             last: None,
+            last_taken: None,
             session_ignored: HashSet::new(),
             undo_counts: HashMap::new(),
             immediate_window,
@@ -42,6 +52,7 @@ impl UndoManager {
 
     pub fn record(&mut self, snapshot: UndoSnapshot) {
         self.last = Some(snapshot);
+        self.last_taken = None;
     }
 
     /// Invalidate pending Undo (must be called on Enter, focus change, navigation, mouse click, etc.).
@@ -103,19 +114,50 @@ impl UndoManager {
             return None;
         }
         let snap = self.last.take()?;
+        let word_lower = snap.original_word_lower.clone();
+        let was_session_ignored = self.session_ignored.contains(&word_lower);
+        let prev_undo_count = self.undo_counts.get(&word_lower).copied();
         let mut persist = false;
-        if auto_learn && !snap.original_word_lower.is_empty() {
-            self.session_ignored
-                .insert(snap.original_word_lower.clone());
-            let count = self
-                .undo_counts
-                .entry(snap.original_word_lower.clone())
-                .or_insert(0);
+        if auto_learn && !word_lower.is_empty() {
+            self.session_ignored.insert(word_lower.clone());
+            let count = self.undo_counts.entry(word_lower.clone()).or_insert(0);
             *count = count.saturating_add(1);
             if *count >= 2 {
                 persist = true;
             }
         }
+        self.last_taken = Some(UndoTakeRollback {
+            snapshot: snap.clone(),
+            word_lower,
+            was_session_ignored,
+            prev_undo_count,
+        });
         Some((snap, persist))
+    }
+
+    /// Undo the side effects of the most recent `take_undo` when the platform layer could not
+    /// actually execute the Undo (e.g. unheld key, TIS mismatch, or focus change).
+    pub fn rollback_last_taken(&mut self, restore_snapshot: bool) {
+        let Some(rec) = self.last_taken.take() else {
+            return;
+        };
+        if !rec.word_lower.is_empty() {
+            if !rec.was_session_ignored {
+                self.session_ignored.remove(&rec.word_lower);
+            }
+            match rec.prev_undo_count {
+                Some(prev) => {
+                    self.undo_counts.insert(rec.word_lower, prev);
+                }
+                None => {
+                    self.undo_counts.remove(&rec.word_lower);
+                }
+            }
+        }
+        if restore_snapshot {
+            self.last = Some(rec.snapshot);
+        } else {
+            self.last = None;
+        }
     }
 }

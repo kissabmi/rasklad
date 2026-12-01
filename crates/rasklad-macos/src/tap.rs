@@ -100,6 +100,10 @@ pub struct TapShared {
     /// Set by worker immediately before final queue drain so tap stops suppressing new keys
     /// for `hold_id` without racing against a newer hold!
     pub closing_hold_id: AtomicU64,
+    /// True while `tap_callback` is actively executing on the tap thread; lets worker wait
+    /// (<= 2 ms spin) after setting `closing_hold_id` so no in-flight callback can push a late
+    /// `QueuedMacKey` after the final queue drain!
+    pub tap_in_cb: AtomicBool,
     pub replaying_active: AtomicBool,
     pub live_flags: AtomicU64,
     pub user_paused: AtomicBool,
@@ -121,6 +125,7 @@ impl TapShared {
             focus_epoch: AtomicU64::new(1),
             active_hold_id: AtomicU64::new(0),
             closing_hold_id: AtomicU64::new(0),
+            tap_in_cb: AtomicBool::new(false),
             replaying_active: AtomicBool::new(false),
             live_flags: AtomicU64::new(0),
             user_paused: AtomicBool::new(false),
@@ -134,10 +139,15 @@ impl TapShared {
         self.policy_bits.store(bits, Ordering::Release);
     }
 
-    /// Signal tap to stop queuing additional keys for `hold_id` before worker's final drain.
+    /// Signal tap to stop queuing additional keys for `hold_id` and wait (<= 2 ms) for any
+    /// in-flight 0-ms lock-free `tap_callback` to finish pushing before the worker's final drain.
     pub fn begin_closing_hold(&self, hold_id: u64) {
-        if self.active_hold_id.load(Ordering::Acquire) == hold_id {
-            self.closing_hold_id.store(hold_id, Ordering::Release);
+        if self.active_hold_id.load(Ordering::SeqCst) == hold_id {
+            self.closing_hold_id.store(hold_id, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(2);
+            while self.tap_in_cb.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
         }
     }
 
@@ -146,24 +156,34 @@ impl TapShared {
     pub fn finish_replay(&self, hold_id: u64) {
         if self
             .active_hold_id
-            .compare_exchange(hold_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(hold_id, 0, Ordering::SeqCst, Ordering::Acquire)
             .is_ok()
         {
-            self.replaying_active.store(false, Ordering::Release);
+            self.replaying_active.store(false, Ordering::SeqCst);
         }
         let _ =
             self.closing_hold_id
-                .compare_exchange(hold_id, 0, Ordering::AcqRel, Ordering::Acquire);
+                .compare_exchange(hold_id, 0, Ordering::SeqCst, Ordering::Acquire);
     }
 
     pub fn stop_tap_loop(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        let ptr = self.tap_runloop_ptr.load(Ordering::Acquire) as CFRunLoopRef;
+        self.shutdown.store(true, Ordering::SeqCst);
+        let ptr = self.tap_runloop_ptr.load(Ordering::SeqCst) as CFRunLoopRef;
         if !ptr.is_null() {
             unsafe {
                 CFRunLoopStop(ptr);
                 CFRunLoopWakeUp(ptr);
             }
+        }
+    }
+}
+
+struct TapCbGuard(*const AtomicBool);
+
+impl Drop for TapCbGuard {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.0).store(false, Ordering::Release);
         }
     }
 }
@@ -283,7 +303,7 @@ pub fn run_tap_thread(shared: Arc<TapShared>, producers: TapProducers) {
             ctx.watchdog_ok = timer.is_some();
 
             let rl = CFRunLoopGetCurrent();
-            shared.tap_runloop_ptr.store(rl as usize, Ordering::Release);
+            shared.tap_runloop_ptr.store(rl as usize, Ordering::SeqCst);
 
             CFRunLoopAddSource(rl, source.as_mut_ptr(), kCFRunLoopCommonModes);
             if let Some(ref t) = timer {
@@ -294,9 +314,13 @@ pub fn run_tap_thread(shared: Arc<TapShared>, producers: TapProducers) {
                 .tap_enabled
                 .store(CGEventTapIsEnabled(port) != 0, Ordering::Release);
 
-            CFRunLoopRun();
+            // Re-check shutdown AFTER publishing `tap_runloop_ptr` (`SeqCst` Dekker pair with
+            // `stop_tap_loop`) so teardown can never hang in `CFRunLoopRun()`.
+            if !shared.shutdown.load(Ordering::SeqCst) {
+                CFRunLoopRun();
+            }
 
-            shared.tap_runloop_ptr.store(0, Ordering::Release);
+            shared.tap_runloop_ptr.store(0, Ordering::SeqCst);
             shared.tap_enabled.store(false, Ordering::Release);
             ctx.port = std::ptr::null_mut();
             if let Some(ref t) = timer {
@@ -313,6 +337,12 @@ unsafe extern "C" fn watchdog_timer_callback(_timer: CFRunLoopTimerRef, info: *m
         return;
     }
     let ctx = &mut *(info as *mut TapContext);
+
+    // 0. Guarantee runloop exits promptly even if `stop_tap_loop` raced right before `CFRunLoopRun`.
+    if ctx.shared.shutdown.load(Ordering::Acquire) {
+        CFRunLoopStop(CFRunLoopGetCurrent());
+        return;
+    }
 
     // 1. Re-enable tap if it was disabled while paused and the user has now resumed.
     if !ctx.shared.user_paused.load(Ordering::Acquire)
@@ -333,13 +363,15 @@ unsafe extern "C" fn watchdog_timer_callback(_timer: CFRunLoopTimerRef, info: *m
     }
     if let Some(started) = ctx.hold_started_at {
         if started.elapsed() >= HOLD_DEADLINE {
-            let hid = ctx.shared.active_hold_id.swap(0, Ordering::AcqRel);
-            ctx.shared.closing_hold_id.store(0, Ordering::Release);
-            ctx.shared.replaying_active.store(false, Ordering::Release);
+            let hid = ctx.shared.active_hold_id.swap(0, Ordering::SeqCst);
+            ctx.shared.closing_hold_id.store(0, Ordering::SeqCst);
+            ctx.shared.replaying_active.store(false, Ordering::SeqCst);
             ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
             ctx.hold_started_at = None;
             ctx.suppress_up_kc = None;
-            let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+            if hid != 0 {
+                let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+            }
         }
     }
 }
@@ -354,6 +386,9 @@ unsafe extern "C" fn tap_callback(
         return event;
     }
     let ctx = &mut *(user_info as *mut TapContext);
+    let cb_flag_ptr: *const AtomicBool = &ctx.shared.tap_in_cb;
+    (*cb_flag_ptr).store(true, Ordering::SeqCst);
+    let _cb_guard = TapCbGuard(cb_flag_ptr);
 
     // 1. Handle tap-disabled notifications BEFORE inspecting event fields!
     if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
@@ -434,9 +469,9 @@ unsafe extern "C" fn tap_callback(
     }
 
     // 5. While a hold/replacement is in flight (and not closing), queue subsequent physical keys!
-    if ctx.shared.replaying_active.load(Ordering::Acquire) {
-        let cur_hid = ctx.shared.active_hold_id.load(Ordering::Acquire);
-        let closing_hid = ctx.shared.closing_hold_id.load(Ordering::Acquire);
+    if ctx.shared.replaying_active.load(Ordering::SeqCst) {
+        let cur_hid = ctx.shared.active_hold_id.load(Ordering::SeqCst);
+        let closing_hid = ctx.shared.closing_hold_id.load(Ordering::SeqCst);
         let timed_out = ctx
             .hold_started_at
             .is_some_and(|t| now.duration_since(t) >= HOLD_DEADLINE);
@@ -460,18 +495,24 @@ unsafe extern "C" fn tap_callback(
                     return std::ptr::null_mut();
                 }
                 // Queue full -> invalidate hold & pass key through cleanly!
-                let hid = ctx.shared.active_hold_id.swap(0, Ordering::AcqRel);
-                ctx.shared.replaying_active.store(false, Ordering::Release);
+                let hid = ctx.shared.active_hold_id.swap(0, Ordering::SeqCst);
+                ctx.shared.closing_hold_id.store(0, Ordering::SeqCst);
+                ctx.shared.replaying_active.store(false, Ordering::SeqCst);
                 ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
                 ctx.hold_started_at = None;
-                let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+                if hid != 0 {
+                    let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+                }
             }
         } else if timed_out {
-            let hid = ctx.shared.active_hold_id.swap(0, Ordering::AcqRel);
-            ctx.shared.replaying_active.store(false, Ordering::Release);
+            let hid = ctx.shared.active_hold_id.swap(0, Ordering::SeqCst);
+            ctx.shared.closing_hold_id.store(0, Ordering::SeqCst);
+            ctx.shared.replaying_active.store(false, Ordering::SeqCst);
             ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
             ctx.hold_started_at = None;
-            let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+            if hid != 0 {
+                let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+            }
         }
     }
 
@@ -486,13 +527,14 @@ unsafe extern "C" fn tap_callback(
     let bits = ctx.shared.policy_bits.load(Ordering::Acquire);
     let epoch = ctx.shared.focus_epoch.load(Ordering::Acquire);
 
-    // 6. O(1) trigger hold decision (requires live watchdog + >= 2 free SPSC slots!).
+    // 6. O(1) trigger hold decision (requires live watchdog, no closing hold, and >= 2 free SPSC slots!).
     let should_hold = ctx.watchdog_ok
         && event_type == K_CG_EVENT_KEY_DOWN
         && !is_repeat
         && !secondary_fn
         && (bits & POLICY_ACTIVE) != 0
-        && !ctx.shared.replaying_active.load(Ordering::Acquire)
+        && !ctx.shared.replaying_active.load(Ordering::SeqCst)
+        && ctx.shared.closing_hold_id.load(Ordering::SeqCst) == 0
         && ctx.event_tx.slots() >= 2
         && (((keycode == KVK_SPACE && (bits & POLICY_HOLD_SPACE) != 0)
             && !mods.ctrl
