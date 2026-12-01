@@ -207,6 +207,14 @@ impl Engine {
         self.last_shift_tap = None;
     }
 
+    /// Roll back an unconfirmed replacement (e.g. helper rejected an expired `hold_id`)
+    /// so Undo cannot later revert a replacement that never happened!
+    pub fn rollback_unconfirmed_replacement(&mut self, layout_before: Layout) {
+        self.layout = layout_before;
+        self.total_corrections = self.total_corrections.saturating_sub(1);
+        self.clear_all_buffers();
+    }
+
     #[inline]
     fn is_accumulation_allowed(&self) -> bool {
         if self.is_paused() || self.profile == AppProfile::Disabled {

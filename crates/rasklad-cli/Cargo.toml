@@ -1,0 +1,22 @@
+[package]
+name = "rasklad"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight cross-platform RU <-> EN automatic keyboard layout switcher for Linux (Wayland + X11) and Windows"
+
+[[bin]]
+name = "rasklad"
+path = "src/main.rs"
+
+[dependencies]
+rasklad-core = { path = "../rasklad-core" }
+rasklad-ipc = { path = "../rasklad-ipc" }
+rasklad-linux = { path = "../rasklad-linux" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

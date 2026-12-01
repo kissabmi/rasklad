@@ -1,0 +1,17 @@
+[package]
+name = "rasklad-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Framed IPC protocol between rasklad helper, agent, CLI, and Waybar"
+
+[dependencies]
+rasklad-core = { path = "../rasklad-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

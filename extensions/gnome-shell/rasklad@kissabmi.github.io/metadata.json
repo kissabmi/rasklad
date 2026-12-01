@@ -1,0 +1,8 @@
+{
+  "uuid": "rasklad@kissabmi.github.io",
+  "name": "rasklad Layout Bridge",
+  "description": "Minimal local D-Bus bridge exposing GNOME Shell input source index, layout switch, active window class, and Shell password-dialog state for rasklad.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/kissabmi/rasklad",
+  "version": 1
+}
