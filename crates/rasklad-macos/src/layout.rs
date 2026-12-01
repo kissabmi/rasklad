@@ -3,6 +3,7 @@
 //! Supports both Russian layouts on macOS:
 //! - `com.apple.keylayout.RussianWin` -> `RuVariant::RussianPc`
 //! - `com.apple.keylayout.Russian`    -> `RuVariant::RussianApple`
+//!
 //! Resolves the effective `RuVariant` from the installed/preferred Russian TIS ID even when
 //! currently typing in US/ABC so `EN -> RU` conversion matches the exact Russian layout enabled!
 

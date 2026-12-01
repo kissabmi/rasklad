@@ -315,7 +315,7 @@ pub fn ax_selected_text_settable(snapshot: &MacFocusSnapshot) -> Option<bool> {
 }
 
 /// Write `AXSelectedText` directly on the verified element (without touching `NSPasteboard`).
-/// Caller should verify `is_ax_selected_text_settable` and commit IPC cancellation state first!
+/// Caller should verify `ax_selected_text_settable` and commit IPC cancellation state first!
 pub fn set_ax_selected_text(snapshot: &MacFocusSnapshot, replacement: &str) -> bool {
     if snapshot.secure_input || !snapshot.ax_trusted {
         return false;
