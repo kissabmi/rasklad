@@ -1,5 +1,8 @@
 use clap::{Parser, Subcommand};
-use rasklad_core::{classify, encode_text_as_strokes, Decision, Layout, RaskladConfig};
+use rasklad_core::{
+    classify_with_variant, encode_text_as_strokes_with_variant, Decision, Layout, RaskladConfig,
+    RuVariant,
+};
 use rasklad_ipc::{AgentStatus, ControlRequest, ControlResponse};
 #[cfg(target_os = "linux")]
 use serde::Serialize;
@@ -376,11 +379,16 @@ fn cmd_doctor(test_word: Option<String>) -> Result<(), String> {
         let cfg =
             RaskladConfig::load_or_default(&RaskladConfig::default_path()).unwrap_or_default();
         let layout = rasklad_core::detect_dominant_script(&word).unwrap_or(Layout::En);
-        let strokes = encode_text_as_strokes(&word, layout);
+        #[cfg(target_os = "macos")]
+        let ru_variant = rasklad_macos::layout::preferred_ru_variant_main();
+        #[cfg(not(target_os = "macos"))]
+        let ru_variant = RuVariant::RussianPc;
+        let strokes = encode_text_as_strokes_with_variant(&word, layout, ru_variant);
         let empty = HashSet::new();
-        let decision = classify(&strokes, layout, false, &cfg, &empty, &empty);
+        let decision =
+            classify_with_variant(&strokes, layout, ru_variant, false, &cfg, &empty, &empty);
         println!(
-            "input:   {word:?} (detected source layout: {})",
+            "input:   {word:?} (detected source layout: {}, ru_variant: {ru_variant:?})",
             layout.code()
         );
         match decision {

@@ -29,7 +29,7 @@
 | --- | --- | :---: | :---: | :---: | --- |
 | **Arch / Hyprland (Wayland)** | **Проверено вживую** | Да | Да | `hyprctl` + AT-SPI2 | Встроенный модуль `rasklad waybar` |
 | **Windows 10 / 11 (x86_64)** | **Проверено вживую** | Да | Да | Win32 + UIA + UIPI | Без UAC, нативный трей Win32, `KEYEVENTF_UNICODE` |
-| **macOS (arm64 + x86_64)** | Проверено в CI (`macos-latest`), живой тест на Mac в очереди | Да | Нет (v0.2) | `NSWorkspace` + AX + `IsSecureEventInputEnabled` | Нативный статус-бар (`NSStatusBar`), обе раскладки `Russian` и `RussianWin` |
+| **macOS (arm64 + x86_64)** | Сборка и тесты в CI (`macos-latest`), живой тест на Mac в очереди | Реализовано (тест на Mac в очереди) | Нет (v0.2) | `NSWorkspace` + AX + `IsSecureEventInputEnabled` | Нативный статус-бар (`NSStatusBar`), обе раскладки `Russian` и `RussianWin` |
 | **X11 (без прав root)** | Реализовано по протоколу | Да | Нет (пассивный XI2) | XKB + EWMH + AT-SPI2 | Работает **без `sudo` и helper** |
 | **X11 (с `rasklad-helper`)** | Реализовано по протоколу | Да | Да | XKB + EWMH + AT-SPI2 | Полный перехват `Enter` + `uinput` |
 | **Sway / wlroots** | Реализовано по протоколу | Да | Да | `sway` IPC + AT-SPI2 | Раскладка + активный `app_id`/`window_id` |
@@ -58,10 +58,10 @@
 Скачай версионированный `install.sh` и `SHA256SUMS.txt` из [GitHub Releases](https://github.com/kissabmi/rasklad/releases/latest), проверь контрольную сумму и запусти:
 
 ```bash
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt
-grep '  install.sh$' SHA256SUMS.txt | shasum -a 256 -c -
-bash install.sh
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  install.sh$' SHA256SUMS.txt | shasum -a 256 -c - \
+  && bash install.sh
 ```
 
 Либо используй готовую Homebrew-формулу `rasklad.rb`, приложенную к каждому релизу.
@@ -76,9 +76,10 @@ bash install.sh
 **Удаление (macOS):**
 
 ```bash
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/uninstall.sh
-grep '  uninstall.sh$' SHA256SUMS.txt | shasum -a 256 -c -
-bash uninstall.sh
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/uninstall.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  uninstall.sh$' SHA256SUMS.txt | shasum -a 256 -c - \
+  && bash uninstall.sh
 ```
 
 ### Linux
@@ -86,16 +87,17 @@ bash uninstall.sh
 Скачай версионированный `install.sh` и `SHA256SUMS.txt` из [GitHub Releases](https://github.com/kissabmi/rasklad/releases/latest), проверь контрольную сумму перед запуском и выполни:
 
 ```bash
-# 1. Скачивание и проверка install.sh (рекомендуется)
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt
-grep '  install.sh$' SHA256SUMS.txt | sha256sum -c -
+# Wayland (Hyprland/KDE/GNOME/Sway/Niri) или полный X11 с helper:
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  install.sh$' SHA256SUMS.txt | sha256sum -c - \
+  && bash install.sh --with-helper
 
-# 2a. Wayland (Hyprland/KDE/GNOME/Sway/Niri) или полный X11 с helper:
-bash install.sh --with-helper
-
-# 2b. Только X11 без sudo (установка в ~/.local/bin):
-bash install.sh --x11-only
+# Или только X11 без sudo (установка в ~/.local/bin):
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  install.sh$' SHA256SUMS.txt | sha256sum -c - \
+  && bash install.sh --x11-only
 ```
 
 При установке через `.deb`, `.rpm` или Arch `PKGBUILD` (устанавливают `/usr/bin/rasklad`) включи сервисы после установки пакета:
@@ -114,9 +116,10 @@ gnome-extensions enable rasklad@kissabmi.github.io
 **Удаление (Linux, установка скриптом):**
 
 ```bash
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/uninstall.sh
-grep '  uninstall.sh$' SHA256SUMS.txt | sha256sum -c -
-bash uninstall.sh
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/uninstall.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  uninstall.sh$' SHA256SUMS.txt | sha256sum -c - \
+  && bash uninstall.sh
 ```
 
 ### Windows 10/11 (без прав администратора и без UAC)

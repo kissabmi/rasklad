@@ -1,13 +1,15 @@
 //! Main-thread macOS AppKit host (`NSApplication` with `Accessory` policy — no Dock icon!),
-//! optional native `NSStatusBar` menu item, and `CFRunLoopSource` v0 `MainThreadBroker` so the
-//! worker thread can run Carbon TIS / `NSWorkspace` / `NSPasteboard` / menu updates on the main
-//! thread with sub-millisecond latency.
+//! optional native `NSStatusBar` menu item, and synchronized `CFRunLoopSource` v0 `MainThreadBroker`.
+//! - Single `Mutex<BrokerState>` guards `closed`, `queue`, `source: Option<CfOwned>`, and `main_rl`
+//!   so `CFRunLoopSourceSignal` can NEVER race against invalidation/drop (zero UAF!), and shutdown
+//!   immediately drains & drops pending jobs so worker `rx.recv()` never deadlocks.
 
+use crate::control::ControlMessage;
 use crate::ffi::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopRef,
     CFRunLoopRemoveSource, CFRunLoopSourceContext, CFRunLoopSourceCreate,
-    CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopStop,
-    CFRunLoopWakeUp, CFTypeRef, CfOwned,
+    CFRunLoopSourceInvalidate, CFRunLoopSourceSignal, CFRunLoopStop, CFRunLoopWakeUp, CFTypeRef,
+    CfOwned,
 };
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
@@ -26,30 +28,31 @@ use std::sync::{Arc, Mutex};
 
 type MainJob = Box<dyn FnOnce(MainThreadMarker) + Send + 'static>;
 
-struct BrokerInner {
-    queue: Mutex<VecDeque<MainJob>>,
-    source: Mutex<usize>,  // CFRunLoopSourceRef as usize
-    main_rl: Mutex<usize>, // CFRunLoopRef as usize
+struct BrokerState {
+    closed: bool,
+    queue: VecDeque<MainJob>,
+    source: Option<CfOwned>,
+    main_rl: usize, // CFRunLoopRef as usize
 }
 
 /// Handle cloned to worker threads for synchronous or asynchronous execution on the macOS main thread.
 #[derive(Clone)]
 pub struct MainThreadBroker {
-    inner: Arc<BrokerInner>,
+    state: Arc<Mutex<BrokerState>>,
 }
 
 impl MainThreadBroker {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(BrokerInner {
-                queue: Mutex::new(VecDeque::with_capacity(32)),
-                source: Mutex::new(0),
-                main_rl: Mutex::new(0),
-            }),
+            state: Arc::new(Mutex::new(BrokerState {
+                closed: false,
+                queue: VecDeque::with_capacity(32),
+                source: None,
+                main_rl: 0,
+            })),
         }
     }
 
-    /// Execute `f` synchronously on the macOS main thread and return its result.
     pub fn run_sync<T, F>(&self, f: F) -> Result<T, String>
     where
         T: Send + 'static,
@@ -63,7 +66,6 @@ impl MainThreadBroker {
         T: Send + 'static,
         F: FnOnce(MainThreadMarker) -> T + Send + 'static,
     {
-        // Fast path if already on the main thread (e.g. `rasklad doctor`).
         if let Some(mtm) = MainThreadMarker::new() {
             return Ok(f(mtm));
         }
@@ -75,37 +77,38 @@ impl MainThreadBroker {
             .map_err(|_| "macOS main thread loop exited before completing job".to_string())
     }
 
-    /// Post an asynchronous closure to the macOS main thread.
+    /// Post an asynchronous closure to the macOS main thread, signaling the `CFRunLoopSource`
+    /// while holding the state lock so `source` cannot be invalidated or freed concurrently.
     pub fn post_mtm<F>(&self, f: F) -> Result<(), String>
     where
         F: FnOnce(MainThreadMarker) + Send + 'static,
     {
-        {
-            let mut q = self
-                .inner
-                .queue
-                .lock()
-                .map_err(|_| "main thread broker queue poisoned".to_string())?;
-            q.push_back(Box::new(f));
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "main thread broker lock poisoned".to_string())?;
+        if guard.closed {
+            return Err("main thread broker is closed".into());
         }
-        let src = *self.inner.source.lock().unwrap() as CFRunLoopSourceRef;
-        let rl = *self.inner.main_rl.lock().unwrap() as CFRunLoopRef;
-        if src.is_null() || rl.is_null() {
+        let Some(ref src) = guard.source else {
+            return Err("main thread run loop not active".into());
+        };
+        let rl = guard.main_rl as CFRunLoopRef;
+        if rl.is_null() {
             return Err("main thread run loop not active".into());
         }
+        guard.queue.push_back(Box::new(f));
         unsafe {
-            CFRunLoopSourceSignal(src);
+            CFRunLoopSourceSignal(src.as_mut_ptr());
             CFRunLoopWakeUp(rl);
         }
         Ok(())
     }
 
-    /// Query the frontmost application's `(pid, bundle_id)` on the main thread via `NSWorkspace`.
     pub fn frontmost_app(&self) -> Result<(i32, Option<String>), String> {
         self.run_sync(query_frontmost_app_main)
     }
 
-    /// Ask `NSApplication` to stop its run loop cleanly so Rust destructors and thread joins run.
     pub fn request_stop_app(&self) {
         let _ = self.post_mtm(|mtm| {
             let app = NSApplication::sharedApplication(mtm);
@@ -136,7 +139,7 @@ pub fn query_frontmost_app_main() -> (i32, Option<String>) {
 }
 
 struct MenuTargetIvars {
-    ctrl_tx: Sender<ControlRequest>,
+    ctrl_tx: Sender<ControlMessage>,
 }
 
 define_class!(
@@ -149,17 +152,26 @@ define_class!(
     impl MenuTarget {
         #[unsafe(method(onTogglePause:))]
         fn on_toggle_pause(&self, _sender: *mut NSObject) {
-            let _ = self.ivars().ctrl_tx.send(ControlRequest::TogglePaused);
+            let _ = self.ivars().ctrl_tx.send(ControlMessage {
+                request: ControlRequest::TogglePaused,
+                reply: None,
+            });
         }
 
         #[unsafe(method(onConvertSelection:))]
         fn on_convert_selection(&self, _sender: *mut NSObject) {
-            let _ = self.ivars().ctrl_tx.send(ControlRequest::ConvertSelection);
+            let _ = self.ivars().ctrl_tx.send(ControlMessage {
+                request: ControlRequest::ConvertSelection,
+                reply: None,
+            });
         }
 
         #[unsafe(method(onIgnoreApp:))]
         fn on_ignore_app(&self, _sender: *mut NSObject) {
-            let _ = self.ivars().ctrl_tx.send(ControlRequest::IgnoreActiveApp);
+            let _ = self.ivars().ctrl_tx.send(ControlMessage {
+                request: ControlRequest::IgnoreActiveApp,
+                reply: None,
+            });
         }
 
         #[unsafe(method(onOpenConfig:))]
@@ -173,13 +185,16 @@ define_class!(
 
         #[unsafe(method(onQuit:))]
         fn on_quit(&self, _sender: *mut NSObject) {
-            let _ = self.ivars().ctrl_tx.send(ControlRequest::Shutdown);
+            let _ = self.ivars().ctrl_tx.send(ControlMessage {
+                request: ControlRequest::Shutdown,
+                reply: None,
+            });
         }
     }
 );
 
 impl MenuTarget {
-    fn new(mtm: MainThreadMarker, ctrl_tx: Sender<ControlRequest>) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, ctrl_tx: Sender<ControlMessage>) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(MenuTargetIvars { ctrl_tx });
         unsafe { msg_send![super(this), init] }
     }
@@ -196,7 +211,6 @@ thread_local! {
     static TRAY_UI: RefCell<Option<TrayUiState>> = const { RefCell::new(None) };
 }
 
-/// Update the native menu bar title and menu labels from the worker thread (no-op if `--no-tray`).
 pub fn update_menu_bar(
     broker: &MainThreadBroker,
     title: String,
@@ -228,12 +242,10 @@ pub fn update_menu_bar(
     });
 }
 
-/// Run the macOS main thread `NSApplication` loop + `MainThreadBroker` + optional `NSStatusBar` item.
-/// Calls `on_ready` right after the `CFRunLoopSource` is attached so the worker & tap threads can start.
 pub fn run_main_app_loop<F>(
     broker: &MainThreadBroker,
     show_tray: bool,
-    ctrl_tx: Sender<ControlRequest>,
+    ctrl_tx: Sender<ControlMessage>,
     on_ready: F,
 ) -> Result<(), String>
 where
@@ -325,11 +337,10 @@ where
         });
     }
 
-    // Attach CFRunLoopSource v0 on the main run loop to service `MainThreadBroker` jobs.
-    let inner_ptr = Arc::as_ptr(&broker.inner) as *mut c_void;
+    let state_ptr = Arc::as_ptr(&broker.state) as *mut c_void;
     let mut ctx = CFRunLoopSourceContext {
         version: 0,
-        info: inner_ptr,
+        info: state_ptr,
         retain: None,
         release: None,
         copy_description: None,
@@ -350,19 +361,31 @@ where
     unsafe {
         CFRunLoopAddSource(main_rl, source_owned.as_mut_ptr(), kCFRunLoopCommonModes);
     }
-    *broker.inner.source.lock().unwrap() = source_owned.as_mut_ptr() as usize;
-    *broker.inner.main_rl.lock().unwrap() = main_rl as usize;
+    {
+        let mut guard = broker.state.lock().unwrap();
+        guard.closed = false;
+        guard.source = Some(source_owned);
+        guard.main_rl = main_rl as usize;
+    }
 
     on_ready();
 
     app.run();
 
-    // Clean teardown once `request_stop_app()` stops the NSApplication run loop.
-    *broker.inner.source.lock().unwrap() = 0;
-    *broker.inner.main_rl.lock().unwrap() = 0;
-    unsafe {
-        CFRunLoopRemoveSource(main_rl, source_owned.as_mut_ptr(), kCFRunLoopCommonModes);
-        CFRunLoopSourceInvalidate(source_owned.as_mut_ptr());
+    // Synchronized teardown under a single lock: close queue, drop pending jobs so blocked
+    // `run_sync` senders unblock immediately, and detach/invalidate `CFRunLoopSource`.
+    let dropped_source = {
+        let mut guard = broker.state.lock().unwrap();
+        guard.closed = true;
+        guard.queue.clear();
+        guard.main_rl = 0;
+        guard.source.take()
+    };
+    if let Some(src) = dropped_source {
+        unsafe {
+            CFRunLoopRemoveSource(main_rl, src.as_mut_ptr(), kCFRunLoopCommonModes);
+            CFRunLoopSourceInvalidate(src.as_mut_ptr());
+        }
     }
     TRAY_UI.with(|cell| {
         *cell.borrow_mut() = None;
@@ -377,13 +400,16 @@ unsafe extern "C" fn broker_perform_callback(info: *mut c_void) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let inner = &*(info as *const BrokerInner);
+    let state = &*(info as *const Mutex<BrokerState>);
     loop {
         let job = {
-            let Ok(mut q) = inner.queue.lock() else {
+            let Ok(mut guard) = state.lock() else {
                 return;
             };
-            q.pop_front()
+            if guard.closed {
+                return;
+            }
+            guard.queue.pop_front()
         };
         match job {
             Some(f) => f(mtm),

@@ -25,24 +25,26 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
   PLIST_PATH="${HOME}/Library/LaunchAgents/io.github.kissabmi.rasklad.plist"
   UID_NUM="$(id -u)"
 
-  echo "Stopping macOS LaunchAgent and rasklad agent..."
-  if [[ -f "$PLIST_PATH" ]]; then
-    launchctl bootout "gui/${UID_NUM}" "$PLIST_PATH" 2>/dev/null || true
-    rm -f "$PLIST_PATH"
-  fi
-  if [[ -x "${HOME}/.local/bin/rasklad" ]]; then
-    "${HOME}/.local/bin/rasklad" stop 2>/dev/null || true
-  fi
-
   if [[ -f "$USER_MANIFEST" ]]; then
+    echo "Stopping script-installed macOS LaunchAgent and rasklad agent..."
+    if [[ -f "$PLIST_PATH" ]]; then
+      launchctl bootout "gui/${UID_NUM}" "$PLIST_PATH" 2>/dev/null || true
+      rm -f "$PLIST_PATH"
+    fi
     U_BIN="$(read_kv "$USER_MANIFEST" USER_BIN)"
+    if [[ "$U_BIN" == "${HOME}/.local/bin/rasklad" && -x "$U_BIN" ]]; then
+      "$U_BIN" stop 2>/dev/null || true
+    fi
     if [[ "$U_BIN" == "${HOME}/.local/bin/rasklad" ]]; then
       rm -f "$U_BIN"
     fi
     rm -rf "${HOME}/.local/share/rasklad"
+    rm -rf "${HOME}/.local/share/licenses/rasklad"
+    rm -rf "${HOME}/Library/Caches/rasklad"
+  else
+    echo "No script-installed rasklad manifest found at ${USER_MANIFEST}."
+    echo "If installed via Homebrew, uninstall with: brew services stop rasklad && brew uninstall rasklad"
   fi
-  rm -rf "${HOME}/.local/share/licenses/rasklad"
-  rm -rf "${HOME}/Library/Caches/rasklad"
 
   if [[ "$PURGE" == "1" ]]; then
     rm -rf "${HOME}/.config/rasklad"
@@ -50,7 +52,7 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
   else
     echo "Config preserved at ${HOME}/.config/rasklad (pass --purge to remove)."
   fi
-  echo "rasklad cleanly uninstalled on macOS."
+  echo "rasklad uninstall complete on macOS."
   exit 0
 fi
 

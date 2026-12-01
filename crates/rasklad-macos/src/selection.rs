@@ -1,19 +1,24 @@
-//! Safe macOS manual selected-text conversion via `NSPasteboard`:
-//! - Refuses to run when Secure Input is active or focused field is `Password`
-//! - Skips concealed/transient/auto-generated pasteboard items (e.g. 1Password / Bitwarden)
-//! - Polls `NSPasteboard.changeCount` bounded <= 150 ms after tagged `Cmd+C`
-//! - Cross-checks clipboard text against `AXSelectedText` when AX provides it
-//! - Re-verifies exact `(pid, window_hash, element_hash)` before tagged `Cmd+V`
-//! - Restores saved plain text ONLY if pasteboard `changeCount` still belongs to our operation
+//! Safe macOS manual selected-text conversion:
+//! - Enforces `AppProfile::Disabled`, `IsSecureEventInputEnabled()`, `AXIsProcessTrusted()`,
+//!   and `strict_password_guard` (`FieldState::EditableNormal`) before touching selection or clipboard!
+//! - Prefers AX-native `AXSelectedText` replacement (zero `NSPasteboard` mutation!).
+//! - Clipboard fallback refuses BEFORE `Cmd+C` if pasteboard holds concealed, non-plain-text
+//!   (images/RTF/files), or oversized data that cannot be safely restored.
+//! - Requires confirmed `AXSelectedText` match, executes `changeCount` check + write atomically in a
+//!   single main-thread job, checks `setString_forType` return value, and restores saved plain text
+//!   ONLY after confirming target paste consumption while `changeCount` still belongs to our operation.
 
 use crate::focus::{
-    is_secure_input_enabled, probe_focus_ax, read_ax_selected_text, MacFocusSnapshot,
+    is_secure_input_enabled, probe_focus_ax, read_ax_selected_text, try_replace_ax_selected_text,
+    MacFocusSnapshot,
 };
 use crate::inject::send_cmd_copy_or_paste;
 use crate::tray::MainThreadBroker;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
-use rasklad_core::{convert_selection_text_with_variant, FieldState, RuVariant};
+use rasklad_core::{
+    convert_selection_text_with_variant, AppProfile, FieldState, RaskladConfig, RuVariant,
+};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -24,49 +29,55 @@ static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 struct PasteboardSnapshot {
     change_count: isize,
     plain_text: Option<String>,
+    restorable: bool,
     concealed: bool,
 }
 
-/// Read current pasteboard state safely on the main thread.
 fn snapshot_pasteboard_main() -> PasteboardSnapshot {
-    unsafe {
-        let pb = NSPasteboard::generalPasteboard();
-        let change_count = pb.changeCount();
-        let concealed = pasteboard_has_sensitive_marker(&pb);
-        let plain_text = if concealed {
-            None
-        } else {
-            pb.stringForType(NSPasteboardTypeString)
-                .map(|s| s.to_string())
-                .filter(|s| s.len() <= MAX_CLIPBOARD_BYTES)
-        };
-        PasteboardSnapshot {
-            change_count,
-            plain_text,
-            concealed,
-        }
+    let pb = NSPasteboard::generalPasteboard();
+    let change_count = pb.changeCount();
+    let (concealed, only_plain_text_or_empty) = inspect_pasteboard_types(&pb);
+    let raw_str = pb
+        .stringForType(unsafe { NSPasteboardTypeString })
+        .map(|s| s.to_string());
+    let oversized = raw_str
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_CLIPBOARD_BYTES);
+    let restorable = !concealed && only_plain_text_or_empty && !oversized;
+    let plain_text = if !concealed && !oversized {
+        raw_str
+    } else {
+        None
+    };
+    PasteboardSnapshot {
+        change_count,
+        plain_text,
+        restorable,
+        concealed,
     }
 }
 
-fn write_pasteboard_string_main(text: &str) -> isize {
-    unsafe {
-        let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
-        let ns = NSString::from_str(text);
-        let _ = pb.setString_forType(&ns, NSPasteboardTypeString);
-        pb.changeCount()
+/// Atomically verify expected `changeCount` and write `text` in a single main-thread step.
+fn write_pasteboard_if_count_main(expected_count: isize, text: &str) -> Result<isize, String> {
+    let pb = NSPasteboard::generalPasteboard();
+    if pb.changeCount() != expected_count {
+        return Err("clipboard changed concurrently before write; aborted".into());
     }
+    pb.clearContents();
+    let ns = NSString::from_str(text);
+    if !pb.setString_forType(&ns, unsafe { NSPasteboardTypeString }) {
+        return Err("NSPasteboard setString_forType returned false".into());
+    }
+    Ok(pb.changeCount())
 }
 
-fn pasteboard_change_count_main() -> isize {
-    unsafe { NSPasteboard::generalPasteboard().changeCount() }
-}
-
-unsafe fn pasteboard_has_sensitive_marker(pb: &NSPasteboard) -> bool {
+fn inspect_pasteboard_types(pb: &NSPasteboard) -> (bool, bool) {
     let Some(types) = pb.types() else {
-        return false;
+        return (false, true);
     };
     let count = types.count();
+    let mut concealed = false;
+    let mut only_plain = true;
     for i in 0..count {
         let t = types.objectAtIndex(i).to_string();
         if matches!(
@@ -76,34 +87,59 @@ unsafe fn pasteboard_has_sensitive_marker(pb: &NSPasteboard) -> bool {
                 | "org.nspasteboard.AutoGeneratedType"
                 | "com.agilebits.onepassword"
         ) {
-            return true;
+            concealed = true;
+            only_plain = false;
+        } else if !matches!(
+            t.as_str(),
+            "public.utf8-plain-text" | "NSStringPboardType" | "public.text"
+        ) {
+            only_plain = false;
         }
     }
-    false
+    (concealed, only_plain)
 }
 
-/// Execute serialized selected-text conversion using `broker` for main-thread AppKit calls.
+/// Execute serialized, fail-closed selected-text conversion.
+/// When `bound_focus` is `Some`, verifies the live focused control still matches that exact target.
 pub fn convert_selected_text(
     broker: &MainThreadBroker,
+    config: &RaskladConfig,
     ru_variant: RuVariant,
+    bound_focus: Option<&MacFocusSnapshot>,
 ) -> Result<String, String> {
     let _guard = CLIPBOARD_LOCK
         .lock()
         .map_err(|_| "clipboard lock poisoned".to_string())?;
 
-    if is_secure_input_enabled() {
-        return Err("Secure Event Input is active; refusing selection conversion".into());
+    let focus_before = verify_allowed_target(broker, config, bound_focus)?;
+
+    // Require confirmed AX selection so we never blindly copy/paste arbitrary clipboard state.
+    let ax_selected = read_ax_selected_text(&focus_before).ok_or_else(|| {
+        "no verified AX text selection in focused control; refusing clipboard fallback".to_string()
+    })?;
+    if ax_selected.trim().is_empty() || ax_selected.len() > MAX_CLIPBOARD_BYTES {
+        return Err("selection is empty or exceeds size limit".into());
     }
 
-    let (pid, bundle_id) = broker.frontmost_app()?;
-    let focus_before = probe_focus_ax(pid, bundle_id);
-    if focus_before.field_state == FieldState::Password {
-        return Err("focused field is a password input; refusing selection conversion".into());
+    let (converted, _target) = convert_selection_text_with_variant(&ax_selected, None, ru_variant);
+
+    // Path 1 (preferred): AX-native replacement — never touches NSPasteboard at all!
+    let live_before_ax = verify_allowed_target(broker, config, Some(&focus_before))?;
+    if read_ax_selected_text(&live_before_ax).as_deref() == Some(ax_selected.as_str())
+        && try_replace_ax_selected_text(&live_before_ax, &converted)
+    {
+        return Ok(converted);
     }
 
-    let ax_selected = read_ax_selected_text(pid);
-
+    // Path 2: Clipboard fallback — refuse BEFORE Cmd+C if existing clipboard cannot be fully restored!
     let snap_before = broker.run_sync(snapshot_pasteboard_main)?;
+    if !snap_before.restorable {
+        return Err(
+            "clipboard holds non-plain-text, oversized, or concealed data; refusing to overwrite"
+                .into(),
+        );
+    }
+
     if !send_cmd_copy_or_paste(true) {
         return Err("failed to post Cmd+C".into());
     }
@@ -120,83 +156,110 @@ pub fn convert_selected_text(
     }
 
     let Some(copied) = copied_snap else {
-        return Err("target application did not copy any selection".into());
+        return Err("target application did not copy selection".into());
     };
     if copied.concealed {
         return Err("copied clipboard item is marked concealed/transient; aborted".into());
     }
     let Some(selected) = copied.plain_text else {
-        return Err("selection is empty or exceeds size limit".into());
+        return Err("copied selection is empty or oversized".into());
     };
-    if selected.trim().is_empty() {
-        restore_if_owned(broker, copied.change_count, &snap_before);
-        return Err("selection is empty".into());
+    if selected != ax_selected {
+        return Err(
+            "clipboard text did not match verified AX selection (concurrent write); aborted".into(),
+        );
     }
 
-    // If AX provided the exact selected text, verify clipboard matches so a concurrent clipboard
-    // write from another process is never mistakenly pasted over the user's selection!
-    if let Some(ref ax_text) = ax_selected {
-        if ax_text != &selected {
-            return Err(
-                "clipboard content did not match AX selection (concurrent write); aborted".into(),
-            );
-        }
+    // Re-verify exact target + selection before atomically writing converted text to clipboard.
+    let live_before_write = verify_allowed_target(broker, config, Some(&focus_before))?;
+    if read_ax_selected_text(&live_before_write).as_deref() != Some(ax_selected.as_str()) {
+        restore_atomically(broker, copied.change_count, &snap_before);
+        return Err("selection changed before clipboard write; aborted".into());
     }
 
-    // Re-verify exact target (app, window, focused element) before writing clipboard & pasting!
-    if !target_unchanged(broker, &focus_before) {
-        restore_if_owned(broker, copied.change_count, &snap_before);
-        return Err("focus changed during selection conversion; aborted".into());
-    }
-
-    let (converted, _target) = convert_selection_text_with_variant(&selected, None, ru_variant);
     let converted_clone = converted.clone();
-    let our_change_count =
-        broker.run_sync(move || write_pasteboard_string_main(&converted_clone))?;
+    let expected_copy_count = copied.change_count;
+    let our_change_count = broker.run_sync(move || {
+        write_pasteboard_if_count_main(expected_copy_count, &converted_clone)
+    })??;
 
-    if !target_unchanged(broker, &focus_before)
-        || broker.run_sync(pasteboard_change_count_main).unwrap_or(-1) != our_change_count
-    {
-        restore_if_owned(broker, our_change_count, &snap_before);
-        return Err("focus or clipboard changed before Cmd+V; aborted".into());
+    // Re-verify target + selection right before Cmd+V.
+    let live_before_paste = verify_allowed_target(broker, config, Some(&focus_before))?;
+    if read_ax_selected_text(&live_before_paste).as_deref() != Some(ax_selected.as_str()) {
+        restore_atomically(broker, our_change_count, &snap_before);
+        return Err("selection changed before Cmd+V; aborted".into());
     }
 
-    let pasted = send_cmd_copy_or_paste(false);
-    std::thread::sleep(Duration::from_millis(90));
-    restore_if_owned(broker, our_change_count, &snap_before);
-
-    if !pasted {
+    if !send_cmd_copy_or_paste(false) {
+        restore_atomically(broker, our_change_count, &snap_before);
         return Err("failed to post Cmd+V".into());
     }
+
+    // Wait up to 250 ms for target app to consume the paste (observed via AXSelectedText change)
+    // before restoring previous plain text atomically — never clobbering an in-flight paste!
+    let paste_deadline = Instant::now() + Duration::from_millis(250);
+    let mut paste_confirmed = false;
+    while Instant::now() < paste_deadline {
+        std::thread::sleep(Duration::from_millis(15));
+        if let Ok(live) = verify_allowed_target(broker, config, Some(&focus_before)) {
+            if read_ax_selected_text(&live).as_deref() != Some(ax_selected.as_str()) {
+                paste_confirmed = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if paste_confirmed {
+        restore_atomically(broker, our_change_count, &snap_before);
+    }
+
     Ok(converted)
 }
 
-fn target_unchanged(broker: &MainThreadBroker, before: &MacFocusSnapshot) -> bool {
+fn verify_allowed_target(
+    broker: &MainThreadBroker,
+    config: &RaskladConfig,
+    expected: Option<&MacFocusSnapshot>,
+) -> Result<MacFocusSnapshot, String> {
     if is_secure_input_enabled() {
-        return false;
+        return Err("Secure Event Input is active; refusing selection conversion".into());
     }
-    let Ok((pid, bundle_id)) = broker.frontmost_app() else {
-        return false;
-    };
+    let (pid, bundle_id) = broker.frontmost_app()?;
+    let profile = config.profile_for_app(bundle_id.as_deref());
+    if profile == AppProfile::Disabled {
+        return Err("active application is in disabled_apps; refusing selection conversion".into());
+    }
     let live = probe_focus_ax(pid, bundle_id);
-    live.field_state != FieldState::Password && before.same_target(&live)
+    if !live.ax_trusted {
+        return Err("Accessibility permission is required for safe selection conversion".into());
+    }
+    if live.field_state == FieldState::Password
+        || (config.strict_password_guard && live.field_state != FieldState::EditableNormal)
+    {
+        return Err("focused field is not a verified editable text control; refused".into());
+    }
+    if let Some(exp) = expected {
+        if !exp.same_target(&live) {
+            return Err("focus changed during selection conversion; aborted".into());
+        }
+    }
+    Ok(live)
 }
 
-fn restore_if_owned(
+fn restore_atomically(
     broker: &MainThreadBroker,
     expected_change_count: isize,
     before: &PasteboardSnapshot,
 ) {
-    if before.concealed {
+    if !before.restorable {
         return;
     }
     let Some(ref orig) = before.plain_text else {
         return;
     };
-    if broker.run_sync(pasteboard_change_count_main).unwrap_or(-1) == expected_change_count {
-        let text = orig.clone();
-        let _ = broker.run_sync(move || {
-            let _ = write_pasteboard_string_main(&text);
-        });
-    }
+    let text = orig.clone();
+    let _ = broker.run_sync(move || {
+        let _ = write_pasteboard_if_count_main(expected_change_count, &text);
+    });
 }

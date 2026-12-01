@@ -2,7 +2,8 @@
 //! - Tags every synthetic event with `kCGEventSourceUserData = RASKLAD_MAGIC_USER_DATA`
 //! - Uses `kCGEventSourceStatePrivate` so synthetic events never corrupt global physical modifier state
 //! - Splits Unicode text into UTF-16 code-unit chunks (<= 16 units) WITHOUT splitting surrogate pairs
-//! - Never synthesizes fake global modifier key-ups for physically held Cmd/Ctrl/Option keys (avoids stuck modifiers)
+//! - Preserves trigger flags on Pass replay (e.g. `Shift+Space` stays `Shift+Space`)
+//! - Never synthesizes fake global modifier key-ups for physically held Cmd/Ctrl/Option keys
 
 use crate::ffi::{
     CFTypeRef, CGEventCreateKeyboardEvent, CGEventFlags, CGEventKeyboardSetUnicodeString,
@@ -26,6 +27,7 @@ const KVK_V: u16 = 0x09;
 
 #[derive(Debug, Clone, Copy)]
 pub struct QueuedMacKey {
+    pub hold_id: u64,
     pub keycode: u16,
     pub is_up: bool,
     pub flags: CGEventFlags,
@@ -52,6 +54,27 @@ pub fn wait_for_modifiers_clear(
             return false;
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// Re-emit a single held trigger key preserving its exact `CGEventFlags` (e.g. `Shift+Space`).
+pub fn send_passthrough_key(keycode: u16, flags: CGEventFlags) -> bool {
+    unsafe {
+        let Some(src) =
+            CfOwned::from_owned(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) as CFTypeRef)
+        else {
+            return false;
+        };
+        let src_ref = src.as_mut_ptr() as CGEventSourceRef;
+        let Some(down) = make_key_event(src_ref, keycode, true, flags) else {
+            return false;
+        };
+        let Some(up) = make_key_event(src_ref, keycode, false, flags) else {
+            return false;
+        };
+        CGEventPost(K_CG_SESSION_EVENT_TAP, down.as_mut_ptr() as CGEventRef);
+        CGEventPost(K_CG_SESSION_EVENT_TAP, up.as_mut_ptr() as CGEventRef);
     }
     true
 }
@@ -86,7 +109,6 @@ pub fn send_replacement(backspaces: usize, text: &str, trigger_keycode: Option<u
         let mut idx = 0usize;
         while idx < utf16.len() {
             let mut end = (idx + 16).min(utf16.len());
-            // Never end a chunk on a lone high surrogate (0xD800..=0xDBFF).
             if end < utf16.len() && (0xD800..=0xDBFF).contains(&utf16[end - 1]) {
                 end = end.saturating_sub(1);
                 if end == idx {
@@ -134,7 +156,7 @@ pub fn send_replacement(backspaces: usize, text: &str, trigger_keycode: Option<u
 }
 
 /// Replay queued physical keys captured during an active hold in exact FIFO order.
-/// Never replays Return (`0x24`) when `drop_enter` is true.
+/// Caller MUST verify the target focus still matches before invoking this!
 pub fn send_queued_keys(queued: &[QueuedMacKey], drop_enter: bool) {
     if queued.is_empty() {
         return;

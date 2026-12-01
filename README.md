@@ -29,7 +29,7 @@ We explicitly distinguish between environments verified live on real machines an
 | --- | --- | :---: | :---: | :---: | --- |
 | **Arch / Hyprland (Wayland)** | **Live-verified** | Yes | Yes | `hyprctl` + AT-SPI2 | Native `rasklad waybar` module included |
 | **Windows 10 / 11 (x86_64)** | **Live-verified** | Yes | Yes | Win32 + UIA + UIPI check | Zero UAC, native Win32 tray, `KEYEVENTF_UNICODE` |
-| **macOS (arm64 + x86_64)** | CI-verified (`macos-latest`), physical Mac test pending | Yes | No (v0.2) | `NSWorkspace` + AX + `IsSecureEventInputEnabled` | Native menu bar (`NSStatusBar`), supports both `Russian` & `RussianWin` |
+| **macOS (arm64 + x86_64)** | CI build + CLI tests (`macos-latest`), physical Mac live test pending | Implemented (pending Mac test) | No (v0.2) | `NSWorkspace` + AX + `IsSecureEventInputEnabled` | Native menu bar (`NSStatusBar`), supports both `Russian` & `RussianWin` |
 | **X11 (unprivileged mode)** | Protocol-implemented | Yes | No (passive XI2) | XKB + EWMH + AT-SPI2 | Works with **zero root / zero helper** |
 | **X11 (with `rasklad-helper`)** | Protocol-implemented | Yes | Yes | XKB + EWMH + AT-SPI2 | Full `Enter` hold + `uinput` replay |
 | **Sway / wlroots** | Protocol-implemented | Yes | Yes | `sway` IPC + AT-SPI2 | Layout + active `app_id`/`window_id` |
@@ -58,10 +58,10 @@ We explicitly distinguish between environments verified live on real machines an
 Download the versioned `install.sh` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/kissabmi/rasklad/releases/latest), verify the checksum, and run:
 
 ```bash
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt
-grep '  install.sh$' SHA256SUMS.txt | shasum -a 256 -c -
-bash install.sh
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  install.sh$' SHA256SUMS.txt | shasum -a 256 -c - \
+  && bash install.sh
 ```
 
 Or use the rendered Homebrew formula `rasklad.rb` attached to each GitHub Release.
@@ -76,9 +76,10 @@ Or use the rendered Homebrew formula `rasklad.rb` attached to each GitHub Releas
 **Uninstall (macOS):**
 
 ```bash
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/uninstall.sh
-grep '  uninstall.sh$' SHA256SUMS.txt | shasum -a 256 -c -
-bash uninstall.sh
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/uninstall.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  uninstall.sh$' SHA256SUMS.txt | shasum -a 256 -c - \
+  && bash uninstall.sh
 ```
 
 ### Linux
@@ -86,16 +87,17 @@ bash uninstall.sh
 Download the versioned `install.sh` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/kissabmi/rasklad/releases/latest), verify the checksum before executing, and run:
 
 ```bash
-# 1. Download & verify install.sh (recommended)
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt
-grep '  install.sh$' SHA256SUMS.txt | sha256sum -c -
+# Wayland (Hyprland/KDE/GNOME/Sway/Niri) or full X11 mode with helper:
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  install.sh$' SHA256SUMS.txt | sha256sum -c - \
+  && bash install.sh --with-helper
 
-# 2a. Wayland (Hyprland/KDE/GNOME/Sway/Niri) or full X11 mode with helper:
-bash install.sh --with-helper
-
-# 2b. Unprivileged X11-only mode (no sudo, installs to ~/.local/bin):
-bash install.sh --x11-only
+# Or unprivileged X11-only mode (no sudo, installs to ~/.local/bin):
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/install.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  install.sh$' SHA256SUMS.txt | sha256sum -c - \
+  && bash install.sh --x11-only
 ```
 
 For `.deb`, `.rpm`, or Arch `PKGBUILD` installations (which install `/usr/bin/rasklad`), enable the services after installing the package:
@@ -114,9 +116,10 @@ gnome-extensions enable rasklad@kissabmi.github.io
 **Uninstall (script-installed Linux):**
 
 ```bash
-curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/uninstall.sh
-grep '  uninstall.sh$' SHA256SUMS.txt | sha256sum -c -
-bash uninstall.sh
+curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/uninstall.sh \
+  && curl -fsSLO https://github.com/kissabmi/rasklad/releases/latest/download/SHA256SUMS.txt \
+  && grep '  uninstall.sh$' SHA256SUMS.txt | sha256sum -c - \
+  && bash uninstall.sh
 ```
 
 ### Windows 10/11 (Per-user, no Administrator / no UAC)

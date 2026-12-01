@@ -1,10 +1,12 @@
 //! Minimal, explicit-ownership C FFI bindings to Apple system frameworks
 //! (`CoreFoundation`, `CoreGraphics`, `Carbon`, `ApplicationServices`).
-//! Follows CoreFoundation Create/Copy vs Get ownership rules strictly via RAII `CfOwned`.
+//! Enforces CoreFoundation Create/Copy vs Get ownership rules strictly via RAII `CfOwned`
+//! and verifies `CFGetTypeID` before treating any `CFTypeRef` as `CFStringRef`.
 
 use std::ffi::{c_char, c_void, CStr};
 
 pub type CFTypeRef = *const c_void;
+pub type CFTypeID = usize;
 pub type CFStringRef = *const c_void;
 pub type CFArrayRef = *const c_void;
 pub type CFDictionaryRef = *const c_void;
@@ -56,8 +58,8 @@ pub const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: CGEventType = 0xFFFF_FFFF;
 // CGEventField constants
 pub const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 pub const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
-pub const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 pub const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
+pub const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 
 // CGEventFlags masks (aggregated + device-dependent left/right bits from IOLLEvent.h)
 pub const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: CGEventFlags = 0x0001_0000;
@@ -118,7 +120,9 @@ extern "C" {
     pub static kCFRunLoopCommonModes: CFStringRef;
 
     pub fn CFRelease(cf: CFTypeRef);
-    pub fn CFHash(cf: CFTypeRef) -> CFHashCode;
+    pub fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
+    pub fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+    pub fn CFStringGetTypeID() -> CFTypeID;
     pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
 
     pub fn CFStringCreateWithBytes(
@@ -248,13 +252,39 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> AXError;
+    pub fn AXUIElementIsAttributeSettable(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        settable: *mut u8,
+    ) -> AXError;
+    pub fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> AXError;
     pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
 }
 
 /// RAII wrapper for CoreFoundation objects owned via Create/Copy rules.
 pub struct CfOwned(CFTypeRef);
 
+// SAFETY: CoreFoundation reference counting (`CFRelease`), `CFEqual`, and `CFRunLoopSourceSignal`
+// on immutable/AX/RunLoopSource CF handles are thread-safe per Apple documentation.
+unsafe impl Send for CfOwned {}
+unsafe impl Sync for CfOwned {}
+
+impl std::fmt::Debug for CfOwned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CfOwned({:p})", self.0)
+    }
+}
+
 impl CfOwned {
+    /// Wrap a CoreFoundation pointer acquired via a `Create` or `Copy` rule.
+    ///
+    /// # Safety
+    /// `ptr` must either be null or a valid CoreFoundation object whose +1 retain count
+    /// ownership is transferred to this `CfOwned` instance.
     #[inline]
     pub unsafe fn from_owned(ptr: CFTypeRef) -> Option<Self> {
         if ptr.is_null() {
@@ -272,6 +302,11 @@ impl CfOwned {
     #[inline]
     pub fn as_mut_ptr(&self) -> *mut c_void {
         self.0 as *mut c_void
+    }
+
+    #[inline]
+    pub fn cf_equal(&self, other: &Self) -> bool {
+        unsafe { CFEqual(self.0, other.0) != 0 }
     }
 }
 
@@ -298,9 +333,13 @@ pub fn cf_string(s: &str) -> Option<CfOwned> {
     }
 }
 
-/// Read a borrowed `CFStringRef` into a Rust `String`.
-pub unsafe fn cf_string_to_rust(cf: CFStringRef) -> Option<String> {
-    if cf.is_null() {
+/// Read a borrowed `CFTypeRef` into a Rust `String` ONLY if its runtime `CFGetTypeID`
+/// matches `CFStringGetTypeID()`.
+///
+/// # Safety
+/// `cf` must either be null or a valid, live CoreFoundation object pointer.
+pub unsafe fn cf_string_to_rust(cf: CFTypeRef) -> Option<String> {
+    if cf.is_null() || CFGetTypeID(cf) != CFStringGetTypeID() {
         return None;
     }
     let len = CFStringGetLength(cf);

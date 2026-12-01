@@ -3,14 +3,14 @@
 //! Supports both Russian layouts on macOS:
 //! - `com.apple.keylayout.RussianWin` -> `RuVariant::RussianPc`
 //! - `com.apple.keylayout.Russian`    -> `RuVariant::RussianApple`
-//! Unsupported layouts / IMEs (e.g. Russian Phonetic, CJK IME) return `Unsupported(source_id)`
-//! so the agent enters clean pass-through mode without altering text.
+//! Resolves the effective `RuVariant` from the installed/preferred Russian TIS ID even when
+//! currently typing in US/ABC so `EN -> RU` conversion matches the exact Russian layout enabled!
 
 use crate::ffi::{
     cf_string_to_rust, kTISCategoryKeyboardInputSource, kTISPropertyInputSourceCategory,
     kTISPropertyInputSourceID, kTISPropertyInputSourceIsEnabled,
     kTISPropertyInputSourceIsSelectCapable, CFArrayGetCount, CFArrayGetValueAtIndex,
-    CFBooleanGetValue, CFBooleanRef, CFStringRef, CfOwned, TISCopyCurrentKeyboardInputSource,
+    CFBooleanGetValue, CFBooleanRef, CFTypeRef, CfOwned, TISCopyCurrentKeyboardInputSource,
     TISCreateInputSourceList, TISGetInputSourceProperty, TISInputSourceRef, TISSelectInputSource,
 };
 use rasklad_core::{Layout, RuVariant};
@@ -34,10 +34,34 @@ pub enum ActiveLayoutSource {
     Unknown,
 }
 
+impl ActiveLayoutSource {
+    pub fn source_id(&self) -> Option<&str> {
+        match self {
+            Self::Supported { source_id, .. } | Self::Unsupported { source_id } => Some(source_id),
+            Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InstalledSources {
     pub en_ids: Vec<String>,
     pub ru_ids: Vec<String>,
+}
+
+impl InstalledSources {
+    /// Determine which `RuVariant` will be used when targeting Russian, taking into account
+    /// the user's preferred RU source ID (or preferring `RussianWin` if both are enabled).
+    pub fn effective_ru_variant(&self, preferred_ru_id: Option<&str>) -> RuVariant {
+        let chosen = preferred_ru_id
+            .and_then(|pref| self.ru_ids.iter().find(|c| c.as_str() == pref))
+            .or_else(|| self.ru_ids.iter().find(|c| c.as_str() == ID_RUSSIAN_WIN))
+            .or_else(|| self.ru_ids.first());
+        match chosen.map(String::as_str) {
+            Some(ID_RUSSIAN_APPLE) => RuVariant::RussianApple,
+            _ => RuVariant::RussianPc,
+        }
+    }
 }
 
 /// Classify a TIS input source ID into a supported `(Layout, RuVariant)` pair.
@@ -50,6 +74,19 @@ pub fn classify_tis_id(id: &str) -> Option<(Layout, RuVariant)> {
     }
 }
 
+/// Determine the preferred `RuVariant` for `rasklad doctor --test` on macOS (MUST run on main thread).
+pub fn preferred_ru_variant_main() -> RuVariant {
+    if let ActiveLayoutSource::Supported {
+        layout: Layout::Ru,
+        ru_variant,
+        ..
+    } = current_input_source_main()
+    {
+        return ru_variant;
+    }
+    list_supported_sources_main().effective_ru_variant(None)
+}
+
 /// Read the currently active keyboard input source (MUST run on main thread).
 pub fn current_input_source_main() -> ActiveLayoutSource {
     unsafe {
@@ -59,7 +96,7 @@ pub fn current_input_source_main() -> ActiveLayoutSource {
         let id_ptr = TISGetInputSourceProperty(
             src.as_mut_ptr() as TISInputSourceRef,
             kTISPropertyInputSourceID,
-        ) as CFStringRef;
+        ) as CFTypeRef;
         let Some(source_id) = cf_string_to_rust(id_ptr) else {
             return ActiveLayoutSource::Unknown;
         };
@@ -83,7 +120,7 @@ pub fn list_supported_sources_main() -> InstalledSources {
             return out;
         };
         let count = CFArrayGetCount(arr.as_ptr());
-        let expected_cat = cf_string_to_rust(kTISCategoryKeyboardInputSource);
+        let expected_cat = cf_string_to_rust(kTISCategoryKeyboardInputSource as CFTypeRef);
 
         for i in 0..count {
             let item = CFArrayGetValueAtIndex(arr.as_ptr(), i) as TISInputSourceRef;
@@ -102,11 +139,11 @@ pub fn list_supported_sources_main() -> InstalledSources {
                 continue;
             }
             let cat_ptr =
-                TISGetInputSourceProperty(item, kTISPropertyInputSourceCategory) as CFStringRef;
+                TISGetInputSourceProperty(item, kTISPropertyInputSourceCategory) as CFTypeRef;
             if cf_string_to_rust(cat_ptr) != expected_cat {
                 continue;
             }
-            let id_ptr = TISGetInputSourceProperty(item, kTISPropertyInputSourceID) as CFStringRef;
+            let id_ptr = TISGetInputSourceProperty(item, kTISPropertyInputSourceID) as CFTypeRef;
             let Some(id) = cf_string_to_rust(id_ptr) else {
                 continue;
             };
@@ -164,7 +201,7 @@ pub fn select_layout_main(
             if item.is_null() {
                 continue;
             }
-            let id_ptr = TISGetInputSourceProperty(item, kTISPropertyInputSourceID) as CFStringRef;
+            let id_ptr = TISGetInputSourceProperty(item, kTISPropertyInputSourceID) as CFTypeRef;
             if cf_string_to_rust(id_ptr).as_deref() == Some(chosen_id.as_str()) {
                 found_ref = item;
                 break;

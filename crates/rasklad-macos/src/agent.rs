@@ -1,33 +1,37 @@
 //! macOS agent coordinator (3-executor architecture):
 //! 1. Main thread: `NSApplication` (`Accessory`), `NSStatusBar` menu, Carbon TIS, `NSWorkspace`, `NSPasteboard`.
-//! 2. Tap thread: 0-ms lock-free `CGEventTap` + 30 ms `CFRunLoopTimer` watchdog.
+//! 2. Tap thread: 0-ms lock-free `CGEventTap` + 30 ms `CFRunLoopTimer` watchdog + TCC retry loop.
 //! 3. Worker thread: owns `Engine` exclusively, consumes lock-free `rtrb` ring buffers,
-//!    probes live Secure Input + AX focus, coordinates TIS layout switch + `CGEvent` injection,
-//!    and rolls back unconfirmed replacements cleanly.
+//!    probes live Secure Input + `CFEqual`-verified AX focus, coordinates TIS layout switch +
+//!    `CGEvent` injection, and strictly rolls back unconfirmed mutations.
 
-use crate::control::{send_control_request, spawn_control_server};
+use crate::control::{send_control_request, spawn_control_server, ControlMessage};
 use crate::ffi::{
-    CGPreflightListenEventAccess, CGPreflightPostEventAccess, K_CG_EVENT_FLAG_MASK_ALTERNATE,
-    K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
+    CGEventFlags, CGPreflightListenEventAccess, CGPreflightPostEventAccess,
+    K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
 };
-use crate::focus::{is_ax_trusted, is_secure_input_enabled, probe_focus_ax, MacFocusSnapshot};
+use crate::focus::{
+    has_non_empty_ax_selection, is_ax_trusted, is_secure_input_enabled, probe_focus_ax,
+    MacFocusSnapshot,
+};
 use crate::inject::{
-    send_queued_keys, send_replacement, trigger_to_macos_keycode, wait_for_modifiers_clear,
-    QueuedMacKey,
+    send_passthrough_key, send_queued_keys, send_replacement, trigger_to_macos_keycode,
+    wait_for_modifiers_clear, QueuedMacKey,
 };
 use crate::layout::{
-    current_input_source_main, list_supported_sources_main, select_layout_main, ActiveLayoutSource,
+    classify_tis_id, current_input_source_main, list_supported_sources_main, select_layout_main,
+    ActiveLayoutSource,
 };
 use crate::selection::convert_selected_text;
 use crate::tap::{
-    create_tap_channels, run_tap_thread, TapConsumers, TapEvent, TapShared, POLICY_ACTIVE,
-    POLICY_HOLD_BACKSPACE_UNDO, POLICY_HOLD_CTRL_SHIFT_SPACE, POLICY_HOLD_CTRL_SHIFT_Z,
-    POLICY_HOLD_SPACE,
+    create_tap_channels, mods_from_cg_flags, run_tap_thread, TapConsumers, TapEvent, TapShared,
+    POLICY_ACTIVE, POLICY_HOLD_BACKSPACE_UNDO, POLICY_HOLD_CTRL_SHIFT_SPACE,
+    POLICY_HOLD_CTRL_SHIFT_Z, POLICY_HOLD_SPACE,
 };
 use crate::tray::{query_frontmost_app_main, run_main_app_loop, update_menu_bar, MainThreadBroker};
 use rasklad_core::{
-    AppProfile, Engine, EngineAction, FieldState, LanguageModels, Layout, ModifierState,
-    PhysicalKey, RaskladConfig, RuVariant,
+    AppProfile, Engine, EngineAction, FieldState, LanguageModels, Layout, PhysicalKey,
+    RaskladConfig,
 };
 use rasklad_ipc::{agent_control_socket_path, AgentStatus, ControlRequest, ControlResponse};
 use std::sync::atomic::Ordering;
@@ -38,6 +42,7 @@ use std::time::{Duration, Instant};
 
 const KVK_RETURN: u16 = 0x24;
 const KVK_SPACE: u16 = 0x31;
+const KVK_BACKSPACE: u16 = 0x33;
 
 pub struct MacAgentOptions {
     pub no_tray: bool,
@@ -55,22 +60,29 @@ pub fn run_agent(opts: MacAgentOptions) -> Result<(), String> {
     // 2. Inspect initial TIS input sources & frontmost app right here on the main thread.
     let installed = list_supported_sources_main();
     let active_src = current_input_source_main();
-    let (initial_layout, initial_ru_variant, initial_source_id) = match &active_src {
+    let (initial_layout, initial_source_id) = match &active_src {
         ActiveLayoutSource::Supported {
-            layout,
+            layout, source_id, ..
+        } => (*layout, Some(source_id.clone())),
+        ActiveLayoutSource::Unsupported { source_id } => (Layout::En, Some(source_id.clone())),
+        ActiveLayoutSource::Unknown => (Layout::En, Some("unknown".into())),
+    };
+
+    // Determine initial Russian variant from active RU source OR installed RU TIS ID
+    // (critical when starting in US/ABC with Apple Russian enabled!).
+    let initial_ru_variant = match &active_src {
+        ActiveLayoutSource::Supported {
+            layout: Layout::Ru,
             ru_variant,
-            source_id,
-        } => (*layout, *ru_variant, Some(source_id.clone())),
-        ActiveLayoutSource::Unsupported { source_id } => {
-            (Layout::En, RuVariant::RussianPc, Some(source_id.clone()))
-        }
-        ActiveLayoutSource::Unknown => (Layout::En, RuVariant::RussianPc, Some("unknown".into())),
+            ..
+        } => *ru_variant,
+        _ => installed.effective_ru_variant(None),
     };
 
     let (init_pid, init_bundle) = query_frontmost_app_main();
     let initial_focus = probe_focus_ax(init_pid, init_bundle);
 
-    // Hold Enter stays disabled (`can_hold_enter = false`) on macOS until live Mac chat verification.
+    // Hold Enter stays disabled (`can_hold_enter = false`) on macOS until live Mac verification.
     let mut engine = Engine::new(config.clone(), initial_layout, false);
     engine.set_ru_variant(initial_ru_variant);
     engine.set_focus(
@@ -80,7 +92,7 @@ pub fn run_agent(opts: MacAgentOptions) -> Result<(), String> {
 
     let degraded_reason = compute_degraded_reason(&installed, true, &active_src);
 
-    let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlRequest>();
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>();
     let status_shared = Arc::new(Mutex::new(AgentStatus {
         running: true,
         paused: !config.enabled,
@@ -123,19 +135,15 @@ pub fn run_agent(opts: MacAgentOptions) -> Result<(), String> {
     let mut active_src_opt = Some(active_src);
 
     run_main_app_loop(&broker, show_tray, ctrl_tx, || {
-        // Spawn dedicated CGEventTap thread once main run loop is ready.
         let prod = producers_opt.take().unwrap();
         let tap_sh = Arc::clone(&tap_shared_for_thread);
         tap_handle = thread::Builder::new()
             .name("rasklad-mac-tap".into())
             .spawn(move || {
-                if let Err(e) = run_tap_thread(tap_sh, prod) {
-                    tracing::error!("{e}");
-                }
+                run_tap_thread(tap_sh, prod);
             })
             .ok();
 
-        // Spawn Engine worker thread.
         let cons = consumers_opt.take().unwrap();
         let eng = engine_opt.take().unwrap();
         let crx = ctrl_rx_opt.take().unwrap();
@@ -159,7 +167,7 @@ pub fn run_agent(opts: MacAgentOptions) -> Result<(), String> {
             .ok();
     })?;
 
-    // Main run loop returned cleanly -> stop tap loop and join threads.
+    // Main run loop returned cleanly -> assert global shutdown BEFORE joining threads!
     tap_shared.stop_tap_loop();
     if let Some(h) = worker_handle {
         let _ = h.join();
@@ -177,7 +185,7 @@ fn run_worker_loop(
     mut active_src: ActiveLayoutSource,
     mut installed: crate::layout::InstalledSources,
     mut consumers: TapConsumers,
-    ctrl_rx: Receiver<ControlRequest>,
+    ctrl_rx: Receiver<ControlMessage>,
     tap_shared: Arc<TapShared>,
     broker: MainThreadBroker,
     status_shared: Arc<Mutex<AgentStatus>>,
@@ -208,10 +216,10 @@ fn run_worker_loop(
         undo_armed,
     ));
 
-    loop {
-        // 1. Drain CLI / menu bar control requests.
-        while let Ok(req) = ctrl_rx.try_recv() {
-            match req {
+    while !tap_shared.shutdown.load(Ordering::Acquire) {
+        // 1. Drain CLI / menu bar control messages.
+        while let Ok(msg) = ctrl_rx.try_recv() {
+            match msg.request {
                 ControlRequest::SetPaused { paused } => {
                     engine.set_paused(paused);
                     tap_shared.user_paused.store(paused, Ordering::Release);
@@ -255,7 +263,17 @@ fn run_worker_loop(
                     }
                 }
                 ControlRequest::ConvertSelection => {
-                    let _ = convert_selected_text(&broker, engine.ru_variant());
+                    let res =
+                        convert_selected_text(&broker, engine.config(), engine.ru_variant(), None);
+                    if let Some(reply_tx) = msg.reply {
+                        let resp = match res {
+                            Ok(converted) => ControlResponse::Ok {
+                                message: format!("converted ({} chars)", converted.chars().count()),
+                            },
+                            Err(e) => ControlResponse::Error { message: e },
+                        };
+                        let _ = reply_tx.send(resp);
+                    }
                 }
                 ControlRequest::Shutdown => {
                     tap_shared.stop_tap_loop();
@@ -291,18 +309,25 @@ fn run_worker_loop(
                     );
                     engine.clear_all_buffers();
                     undo_armed = false;
-                    drain_queued_discard(&mut consumers);
+                    drain_queued_discard_all(&mut consumers);
                 }
-                TapEvent::HoldTimedOut { .. } => {
+                TapEvent::HoldTimedOut { hold_id } => {
                     engine.clear_all_buffers();
                     undo_armed = false;
-                    drain_queued_and_replay(&mut consumers, &mut engine, true);
+                    // Only replay queued keys for this timed-out hold if target focus did NOT change!
+                    let same = verify_target_only(&broker, &live_focus);
+                    if same {
+                        drain_queued_and_replay_safe(&mut consumers, hold_id, &mut engine, true);
+                    } else {
+                        drain_queued_discard_for(&mut consumers, hold_id);
+                    }
                 }
                 TapEvent::Key {
                     keycode,
                     is_down,
                     is_repeat,
                     mods,
+                    raw_flags,
                     secondary_fn,
                     hold_id,
                     focus_epoch,
@@ -316,15 +341,16 @@ fn run_worker_loop(
 
                     let supported = matches!(active_src, ActiveLayoutSource::Supported { .. });
                     if !supported {
-                        // Unsupported layout/IME -> pass-through; if a stale hold somehow arrived, release it.
                         if let Some(hid) = hold_id {
-                            release_hold_pass(
+                            let same = verify_target_only(&broker, &live_focus);
+                            close_hold_passthrough(
                                 hid,
                                 keycode,
+                                raw_flags,
+                                same,
                                 &tap_shared,
                                 &mut consumers,
                                 &mut engine,
-                                true,
                             );
                         }
                         continue;
@@ -343,7 +369,9 @@ fn run_worker_loop(
                             hid,
                             focus_epoch,
                             keycode,
+                            raw_flags,
                             layout_before,
+                            &mut active_src,
                             action,
                             &mut engine,
                             &live_focus,
@@ -354,8 +382,24 @@ fn run_worker_loop(
                             preferred_ru_id.as_deref(),
                             &mut undo_armed,
                         );
-                    } else if matches!(action, EngineAction::ConvertSelection) {
-                        let _ = convert_selected_text(&broker, engine.ru_variant());
+                    } else {
+                        match action {
+                            EngineAction::Pass => {}
+                            EngineAction::ConvertSelection => {
+                                let _ = convert_selected_text(
+                                    &broker,
+                                    engine.config(),
+                                    engine.ru_variant(),
+                                    Some(&live_focus),
+                                );
+                            }
+                            EngineAction::Replace(_) | EngineAction::Undo(_) => {
+                                // Unheld event cannot perform replacement/Undo -> roll back Engine
+                                // immediately so layout, counter, and Undo snapshot stay exact!
+                                engine.rollback_unconfirmed_replacement(layout_before);
+                                undo_armed = false;
+                            }
+                        }
                     }
                 }
             }
@@ -372,7 +416,7 @@ fn run_worker_loop(
         if last_poll.elapsed() >= Duration::from_millis(60) {
             if let Ok((pid, bundle)) = broker.frontmost_app() {
                 let next_focus = probe_focus_ax(pid, bundle);
-                if !next_focus.same_target(&live_focus) {
+                if !next_focus.same_identity_for_poll(&live_focus) {
                     engine.set_focus(next_focus.bundle_id.as_deref(), next_focus.field_state);
                     tap_shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
                     undo_armed = false;
@@ -398,9 +442,12 @@ fn run_worker_loop(
                                     Layout::En => preferred_en_id = Some(source_id.clone()),
                                     Layout::Ru => preferred_ru_id = Some(source_id.clone()),
                                 }
-                                if *layout == Layout::Ru {
-                                    engine.set_ru_variant(*ru_variant);
-                                }
+                                let eff_ru = if *layout == Layout::Ru {
+                                    *ru_variant
+                                } else {
+                                    installed.effective_ru_variant(preferred_ru_id.as_deref())
+                                };
+                                engine.set_ru_variant(eff_ru);
                                 if engine.layout() != *layout {
                                     engine.set_layout(*layout, true);
                                 }
@@ -412,6 +459,9 @@ fn run_worker_loop(
                             }
                         }
                         active_src = src;
+                    } else {
+                        let eff_ru = installed.effective_ru_variant(preferred_ru_id.as_deref());
+                        engine.set_ru_variant(eff_ru);
                     }
                 }
             }
@@ -426,11 +476,10 @@ fn run_worker_loop(
 
             let tap_ok = tap_shared.tap_enabled.load(Ordering::Acquire);
             let degraded = compute_degraded_reason(&installed, tap_ok, &active_src);
-            let src_id_str = match &active_src {
-                ActiveLayoutSource::Supported { source_id, .. }
-                | ActiveLayoutSource::Unsupported { source_id } => Some(source_id.clone()),
-                ActiveLayoutSource::Unknown => Some("unknown".into()),
-            };
+            let src_id_str = active_src
+                .source_id()
+                .map(String::from)
+                .or_else(|| Some("unknown".into()));
 
             if let Ok(mut st) = status_shared.lock() {
                 st.paused = engine.is_paused();
@@ -476,7 +525,9 @@ fn handle_held_action(
     hold_id: u64,
     hold_epoch: u64,
     trigger_kc: u16,
+    trigger_flags: CGEventFlags,
     layout_before: Layout,
+    active_src: &mut ActiveLayoutSource,
     action: EngineAction,
     engine: &mut Engine,
     expected_focus: &MacFocusSnapshot,
@@ -493,53 +544,71 @@ fn handle_held_action(
     };
 
     let strict_pwd = engine.config().strict_password_guard;
-    let verify_target_live = |check_password: bool| -> bool {
+    let verify_target_live = |check_password: bool| -> Option<MacFocusSnapshot> {
         if !hold_still_active() || is_secure_input_enabled() {
-            return false;
+            return None;
         }
-        let Ok((pid, bundle)) = broker.frontmost_app() else {
-            return false;
-        };
+        let (pid, bundle) = broker.frontmost_app().ok()?;
         let live = probe_focus_ax(pid, bundle);
         if !expected_focus.same_target(&live) {
-            return false;
+            return None;
         }
         if check_password
             && (live.field_state == FieldState::Password
-                || (strict_pwd && live.field_state == FieldState::Unknown))
+                || (strict_pwd && live.field_state != FieldState::EditableNormal))
         {
-            return false;
+            return None;
         }
-        true
+        Some(live)
     };
+
+    let blocking_mods = K_CG_EVENT_FLAG_MASK_CONTROL
+        | K_CG_EVENT_FLAG_MASK_ALTERNATE
+        | K_CG_EVENT_FLAG_MASK_COMMAND;
 
     match action {
         EngineAction::Pass => {
             *undo_armed = false;
-            let same = verify_target_live(false);
-            let drop_enter = !same && trigger_kc == KVK_RETURN;
-            if same || !drop_enter {
-                let _ = send_replacement(0, "", Some(trigger_kc));
-            }
-            drain_queued_and_replay(consumers, engine, drop_enter || !same);
-            tap_shared.finish_replay(hold_id);
+            let same = verify_target_live(false).is_some();
+            close_hold_passthrough(
+                hold_id,
+                trigger_kc,
+                trigger_flags,
+                same,
+                tap_shared,
+                consumers,
+                engine,
+            );
         }
         EngineAction::ConvertSelection => {
             *undo_armed = false;
-            let _ = convert_selected_text(broker, engine.ru_variant());
-            drain_queued_and_replay(consumers, engine, false);
-            tap_shared.finish_replay(hold_id);
+            let _ = convert_selected_text(
+                broker,
+                engine.config(),
+                engine.ru_variant(),
+                Some(expected_focus),
+            );
+            let same = verify_target_live(false).is_some();
+            finish_hold_drain(hold_id, same, tap_shared, consumers, engine, false);
         }
         EngineAction::Replace(plan) => {
-            // Safe v0.2.0 policy: skip plans that require hardware CapsLock toggling until
-            // IOHIDSetModifierLockState is live-verified on physical Apple hardware.
-            let blocking_mods = K_CG_EVENT_FLAG_MASK_CONTROL
-                | K_CG_EVENT_FLAG_MASK_ALTERNATE
-                | K_CG_EVENT_FLAG_MASK_COMMAND;
             let mut applied = false;
+            let expected_src_before = active_src.source_id().map(String::from);
+            let mut switched_source_id: Option<String> = None;
+
+            // Verify live TIS ID matches our expected source BEFORE switching (catches manual switch between polls).
+            let tis_matches_before = expected_src_before.as_deref().is_some_and(|exp_id| {
+                broker
+                    .run_sync(current_input_source_main)
+                    .ok()
+                    .and_then(|s| s.source_id().map(String::from))
+                    .as_deref()
+                    == Some(exp_id)
+            });
 
             if !plan.toggle_capslock
-                && verify_target_live(true)
+                && tis_matches_before
+                && verify_target_live(true).is_some()
                 && wait_for_modifiers_clear(
                     &tap_shared.live_flags,
                     blocking_mods,
@@ -553,43 +622,79 @@ fn handle_held_action(
                         Layout::Ru => preferred_ru_id.map(String::from),
                     };
                     let target = plan.target_layout;
-                    layout_ok = broker
+                    switched_source_id = broker
                         .run_sync(move || select_layout_main(target, pref.as_deref()))
                         .ok()
                         .and_then(|r| r.ok())
-                        .flatten()
-                        .is_some();
+                        .flatten();
+                    layout_ok = switched_source_id.is_some();
                 }
 
-                // Re-verify target app, window, AX field, and hold epoch RIGHT BEFORE posting Backspace!
-                if layout_ok && verify_target_live(true) {
-                    let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
-                    applied = send_replacement(plan.backspaces, &plan.replacement_text, trig_kc);
+                // Re-verify epoch, live target (`CFEqual`), no unexpected selection, AND clear modifiers
+                // AFTER AX/TIS right before the first Backspace!
+                if layout_ok {
+                    if let Some(live_now) = verify_target_live(true) {
+                        let mods_clear =
+                            (tap_shared.live_flags.load(Ordering::Acquire) & blocking_mods) == 0;
+                        let no_selection = has_non_empty_ax_selection(&live_now) != Some(true);
+                        if mods_clear && no_selection {
+                            let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
+                            applied =
+                                send_replacement(plan.backspaces, &plan.replacement_text, trig_kc);
+                        }
+                    }
                 }
             }
 
             if !applied {
+                // If we already switched TIS before aborting, restore the previous layout best-effort
+                // and synchronize `active_src` with the real OS input source!
+                if switched_source_id.is_some() {
+                    let prev_id = expected_src_before.clone();
+                    let _ = broker
+                        .run_sync(move || select_layout_main(layout_before, prev_id.as_deref()));
+                    if let Ok(real_src) = broker.run_sync(current_input_source_main) {
+                        *active_src = real_src;
+                    }
+                }
                 engine.rollback_unconfirmed_replacement(layout_before);
                 *undo_armed = false;
-                let same = verify_target_live(false);
+                let same = verify_target_live(false).is_some();
                 if same && !plan.is_manual && trigger_kc == KVK_SPACE {
-                    let _ = send_replacement(0, "", Some(KVK_SPACE));
+                    let _ = send_passthrough_key(trigger_kc, trigger_flags);
                 }
-                drain_queued_and_replay(consumers, engine, !same || trigger_kc == KVK_RETURN);
+                finish_hold_drain(
+                    hold_id,
+                    same,
+                    tap_shared,
+                    consumers,
+                    engine,
+                    trigger_kc == KVK_RETURN,
+                );
             } else {
+                if let Some(new_id) = switched_source_id {
+                    let ru_variant = classify_tis_id(&new_id)
+                        .map(|(_, v)| v)
+                        .unwrap_or_else(|| engine.ru_variant());
+                    *active_src = ActiveLayoutSource::Supported {
+                        layout: plan.target_layout,
+                        ru_variant,
+                        source_id: new_id,
+                    };
+                }
                 *undo_armed = plan.trigger == Some(PhysicalKey::Space) && !plan.is_manual;
-                drain_queued_and_replay(consumers, engine, false);
+                let same = verify_target_live(false).is_some();
+                finish_hold_drain(hold_id, same, tap_shared, consumers, engine, false);
             }
-            tap_shared.finish_replay(hold_id);
         }
         EngineAction::Undo(plan) => {
             *undo_armed = false;
-            let blocking_mods = K_CG_EVENT_FLAG_MASK_CONTROL
-                | K_CG_EVENT_FLAG_MASK_ALTERNATE
-                | K_CG_EVENT_FLAG_MASK_COMMAND;
+            let mut applied = false;
+            let expected_src_before = active_src.source_id().map(String::from);
+            let mut switched_source_id: Option<String> = None;
 
             if !plan.toggle_capslock
-                && verify_target_live(true)
+                && verify_target_live(true).is_some()
                 && wait_for_modifiers_clear(
                     &tap_shared.live_flags,
                     blocking_mods,
@@ -601,45 +706,147 @@ fn handle_held_action(
                     Layout::Ru => preferred_ru_id.map(String::from),
                 };
                 let target = plan.target_layout;
-                let _ = broker.run_sync(move || select_layout_main(target, pref.as_deref()));
+                switched_source_id = broker
+                    .run_sync(move || select_layout_main(target, pref.as_deref()))
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten();
 
-                if verify_target_live(true) {
-                    let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
-                    let ok = send_replacement(plan.backspaces, &plan.restore_text, trig_kc);
-                    if ok && plan.persist_ignore_word.is_some() {
-                        let _ = engine.config().save(&RaskladConfig::default_path());
+                if switched_source_id.is_some() {
+                    if let Some(live_now) = verify_target_live(true) {
+                        let mods_clear =
+                            (tap_shared.live_flags.load(Ordering::Acquire) & blocking_mods) == 0;
+                        let no_selection = has_non_empty_ax_selection(&live_now) != Some(true);
+                        if mods_clear && no_selection {
+                            let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
+                            applied =
+                                send_replacement(plan.backspaces, &plan.restore_text, trig_kc);
+                            if applied && plan.persist_ignore_word.is_some() {
+                                let _ = engine.config().save(&RaskladConfig::default_path());
+                            }
+                        }
                     }
                 }
             }
-            drain_queued_and_replay(consumers, engine, false);
-            tap_shared.finish_replay(hold_id);
+
+            if !applied {
+                if switched_source_id.is_some() {
+                    let prev_id = expected_src_before.clone();
+                    let _ = broker
+                        .run_sync(move || select_layout_main(layout_before, prev_id.as_deref()));
+                    if let Ok(real_src) = broker.run_sync(current_input_source_main) {
+                        *active_src = real_src;
+                    }
+                }
+                engine.set_layout(layout_before, false);
+                let same = verify_target_live(false).is_some();
+                // Restore swallowed Backspace ONLY to the same verified target!
+                if same && trigger_kc == KVK_BACKSPACE {
+                    let _ = send_passthrough_key(trigger_kc, trigger_flags);
+                }
+                finish_hold_drain(hold_id, same, tap_shared, consumers, engine, true);
+            } else {
+                if let Some(new_id) = switched_source_id {
+                    let ru_variant = classify_tis_id(&new_id)
+                        .map(|(_, v)| v)
+                        .unwrap_or_else(|| engine.ru_variant());
+                    *active_src = ActiveLayoutSource::Supported {
+                        layout: plan.target_layout,
+                        ru_variant,
+                        source_id: new_id,
+                    };
+                }
+                let same = verify_target_live(false).is_some();
+                finish_hold_drain(hold_id, same, tap_shared, consumers, engine, false);
+            }
         }
     }
 }
 
-fn release_hold_pass(
+fn verify_target_only(broker: &MainThreadBroker, expected: &MacFocusSnapshot) -> bool {
+    if is_secure_input_enabled() {
+        return false;
+    }
+    let Ok((pid, bundle)) = broker.frontmost_app() else {
+        return false;
+    };
+    let live = probe_focus_ax(pid, bundle);
+    expected.same_target(&live)
+}
+
+fn close_hold_passthrough(
     hold_id: u64,
     trigger_kc: u16,
+    trigger_flags: CGEventFlags,
+    same_target: bool,
+    tap_shared: &TapShared,
+    consumers: &mut TapConsumers,
+    engine: &mut Engine,
+) {
+    if same_target {
+        let _ = send_passthrough_key(trigger_kc, trigger_flags);
+    } else {
+        engine.clear_all_buffers();
+    }
+    finish_hold_drain(
+        hold_id,
+        same_target,
+        tap_shared,
+        consumers,
+        engine,
+        !same_target || trigger_kc == KVK_RETURN,
+    );
+}
+
+/// Safely close a hold without dropping keys between the last pop and tap release:
+/// 1. Tell tap to stop queueing additional keys for `hold_id` (`begin_closing_hold`).
+/// 2. Drain remaining queued keys belonging strictly to `hold_id` (replaying ONLY if `same_target`).
+/// 3. Release `active_hold_id` via CAS (`finish_replay(hold_id)`).
+fn finish_hold_drain(
+    hold_id: u64,
+    same_target: bool,
     tap_shared: &TapShared,
     consumers: &mut TapConsumers,
     engine: &mut Engine,
     drop_enter: bool,
 ) {
-    if !drop_enter || trigger_kc != KVK_RETURN {
-        let _ = send_replacement(0, "", Some(trigger_kc));
+    tap_shared.begin_closing_hold(hold_id);
+    if same_target {
+        drain_queued_and_replay_safe(consumers, hold_id, engine, drop_enter);
+    } else {
+        drain_queued_discard_for(consumers, hold_id);
+        engine.clear_all_buffers();
     }
-    drain_queued_and_replay(consumers, engine, drop_enter);
     tap_shared.finish_replay(hold_id);
 }
 
-fn drain_queued_discard(consumers: &mut TapConsumers) {
+fn drain_queued_discard_all(consumers: &mut TapConsumers) {
     while consumers.queue_rx.pop().is_ok() {}
 }
 
-fn drain_queued_and_replay(consumers: &mut TapConsumers, engine: &mut Engine, drop_enter: bool) {
+fn drain_queued_discard_for(consumers: &mut TapConsumers, hold_id: u64) {
+    while let Ok(q) = consumers.queue_rx.peek() {
+        if q.hold_id != hold_id {
+            break;
+        }
+        let _ = consumers.queue_rx.pop();
+    }
+}
+
+fn drain_queued_and_replay_safe(
+    consumers: &mut TapConsumers,
+    hold_id: u64,
+    engine: &mut Engine,
+    drop_enter: bool,
+) {
     let mut batch: Vec<QueuedMacKey> = Vec::new();
-    while let Ok(q) = consumers.queue_rx.pop() {
-        batch.push(q);
+    while let Ok(q) = consumers.queue_rx.peek() {
+        if q.hold_id != hold_id {
+            break;
+        }
+        if let Ok(item) = consumers.queue_rx.pop() {
+            batch.push(item);
+        }
     }
     if batch.is_empty() {
         return;
@@ -651,10 +858,15 @@ fn drain_queued_and_replay(consumers: &mut TapConsumers, engine: &mut Engine, dr
             continue;
         }
         let key = PhysicalKey::from_macos_keycode(q.keycode);
-        if !q.is_up {
-            let _ = engine.on_key_down(key, ModifierState::default(), now);
+        let mods = mods_from_cg_flags(q.flags);
+        let layout_before = engine.layout();
+        let act = if !q.is_up {
+            engine.on_key_down(key, mods, now)
         } else {
-            let _ = engine.on_key_up(key, now);
+            engine.on_key_up(key, now)
+        };
+        if matches!(act, EngineAction::Replace(_) | EngineAction::Undo(_)) {
+            engine.rollback_unconfirmed_replacement(layout_before);
         }
     }
 }
@@ -667,10 +879,12 @@ fn compute_policy_bits(
 ) -> u32 {
     if !layout_supported
         || focus.secure_input
+        || !focus.ax_trusted
         || engine.is_paused()
         || engine.profile() == AppProfile::Disabled
         || engine.field_state() == FieldState::Password
-        || (engine.config().strict_password_guard && engine.field_state() == FieldState::Unknown)
+        || (engine.config().strict_password_guard
+            && engine.field_state() != FieldState::EditableNormal)
     {
         return 0;
     }

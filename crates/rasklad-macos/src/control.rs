@@ -1,22 +1,30 @@
 //! Hardened per-user macOS control IPC over Unix domain socket (`~/Library/Caches/rasklad/agent.sock`):
-//! - Private `0700` parent directory verified owned by current `eUID` (rejects symlinks)
-//! - Exclusive `flock(LOCK_EX | LOCK_NB)` lockfile guards single-instance startup and stale socket cleanup
+//! - Private `0700` directory created with mode `0700` and verified via open-fd `fstat` (no symlink TOCTOU)
+//! - Exclusive `flock(LOCK_EX | LOCK_NB)` on `O_NOFOLLOW` `agent.lock` guards single-instance startup
+//! - Removes stale `agent.sock` ONLY when verified to be a Unix socket (`is_socket()`)
 //! - `0600` socket permissions + `getpeereid` UID check on BOTH server and client before reading any frame
-//! - Bounded read/write socket timeouts (2 s)
+//! - Propagates real worker `ControlResponse` (including errors) back to CLI callers for synchronous actions
 
 use rasklad_ipc::{
     agent_control_socket_path, read_frame, write_frame, AgentStatus, ControlRequest,
     ControlResponse,
 };
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+/// Envelope delivered from IPC server -> worker, with optional reply channel for actions
+/// whose actual result must be reported back to the CLI (`ConvertSelection`, etc.).
+pub struct ControlMessage {
+    pub request: ControlRequest,
+    pub reply: Option<SyncSender<ControlResponse>>,
+}
 
 /// Guard keeping the exclusive single-instance `flock` alive for the lifetime of the agent.
 pub struct InstanceLockGuard {
@@ -41,23 +49,26 @@ fn verify_peer_euid(stream: &UnixStream) -> Result<(), String> {
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     let my_uid = unsafe { libc::geteuid() };
-    if dir.exists() {
-        let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "refusing to use non-directory or symlink socket dir: {}",
-                dir.display()
-            ));
-        }
-        if meta.uid() != my_uid {
-            return Err(format!(
-                "socket directory {} is owned by uid {}, expected {my_uid}",
-                dir.display(),
-                meta.uid()
-            ));
-        }
-    } else {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if !dir.exists() {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    }
+    // Open directory fd with O_NOFOLLOW and verify ownership/type via fstat on the open descriptor.
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
+        .map_err(|e| format!("refusing unsafe socket directory {}: {e}", dir.display()))?;
+    let meta = dir_file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.uid() != my_uid {
+        return Err(format!(
+            "socket directory {} is owned by uid {}, expected {my_uid}",
+            dir.display(),
+            meta.uid()
+        ));
     }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     Ok(())
@@ -65,7 +76,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 
 pub fn spawn_control_server(
     status: Arc<Mutex<AgentStatus>>,
-    tx: Sender<ControlRequest>,
+    tx: Sender<ControlMessage>,
 ) -> Result<InstanceLockGuard, String> {
     let sock_path = agent_control_socket_path();
     let parent = sock_path
@@ -78,6 +89,8 @@ pub fn spawn_control_server(
         .create(true)
         .read(true)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
     let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -88,12 +101,11 @@ pub fn spawn_control_server(
         ));
     }
 
-    // Safe to remove stale socket strictly while holding the exclusive flock!
-    if sock_path.exists() {
-        let meta = fs::symlink_metadata(&sock_path).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() {
+    // Safe to remove stale socket strictly while holding the exclusive flock AND ONLY if it is a socket!
+    if let Ok(meta) = fs::symlink_metadata(&sock_path) {
+        if !meta.file_type().is_socket() {
             return Err(format!(
-                "refusing to unlink symlink at {}",
+                "refusing to unlink non-socket path at {}",
                 sock_path.display()
             ));
         }
@@ -126,7 +138,7 @@ pub fn spawn_control_server(
 fn handle_client(
     mut stream: UnixStream,
     status: Arc<Mutex<AgentStatus>>,
-    tx: Sender<ControlRequest>,
+    tx: Sender<ControlMessage>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -139,10 +151,37 @@ fn handle_client(
                 let snap = status.lock().unwrap().clone();
                 ControlResponse::Status(snap)
             }
+            ControlRequest::ConvertSelection => {
+                let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
+                if tx
+                    .send(ControlMessage {
+                        request: ControlRequest::ConvertSelection,
+                        reply: Some(reply_tx),
+                    })
+                    .is_err()
+                {
+                    ControlResponse::Error {
+                        message: "agent worker is no longer running".into(),
+                    }
+                } else {
+                    reply_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_else(|_| ControlResponse::Error {
+                            message: "timed out waiting for selection conversion".into(),
+                        })
+                }
+            }
             other => {
                 let msg = format!("queued {other:?}");
-                let _ = tx.send(other);
-                ControlResponse::Ok { message: msg }
+                match tx.send(ControlMessage {
+                    request: other,
+                    reply: None,
+                }) {
+                    Ok(()) => ControlResponse::Ok { message: msg },
+                    Err(_) => ControlResponse::Error {
+                        message: "agent worker is no longer running".into(),
+                    },
+                }
             }
         };
         let _ = write_frame(&mut stream, &resp);
@@ -157,8 +196,8 @@ pub fn send_control_request(req: &ControlRequest) -> Result<ControlResponse, Str
             sock_path.display()
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     verify_peer_euid(&stream)?;
     write_frame(&mut stream, req).map_err(|e| e.to_string())?;
     read_frame::<_, ControlResponse>(&mut stream)
