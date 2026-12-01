@@ -7,15 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Linux platform backend for rasklad: privileged evdev/uinput helper, compositor layout adapters, unprivileged X11 mode, AT-SPI2 guard, and SNI tray"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 rasklad-core = { path = "../rasklad-core" }
 rasklad-ipc = { path = "../rasklad-ipc" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
 libc.workspace = true
 x11rb = { version = "0.13", features = ["xkb", "xinput", "xtest"] }

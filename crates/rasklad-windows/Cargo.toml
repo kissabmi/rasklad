@@ -7,15 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Windows 10/11 platform backend for rasklad: non-blocking WH_KEYBOARD_LL hook, SendInput KEYEVENTF_UNICODE, WM_INPUTLANGCHANGEREQUEST, UIA password guard, and native Win32 tray"
 
-[dependencies]
+[target.'cfg(target_os = "windows")'.dependencies]
 rasklad-core = { path = "../rasklad-core" }
 rasklad-ipc = { path = "../rasklad-ipc" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-
-[target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

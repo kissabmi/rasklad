@@ -286,6 +286,7 @@ fn handle_held_event(
     self_integrity_rid: u32,
     undo_armed: &mut bool,
 ) {
+    let strict_password_guard = engine.config().strict_password_guard;
     let check_target_still_valid = |check_password: bool| -> Option<FocusSnapshot> {
         let live = query_focus(self_integrity_rid, uia.current());
         if live.uipi_blocked
@@ -297,7 +298,7 @@ fn handle_held_event(
         if check_password {
             let live_fs = uia.probe_live_now();
             if live_fs == FieldState::Password
-                || (engine.config().strict_password_guard && live_fs == FieldState::Unknown)
+                || (strict_password_guard && live_fs == FieldState::Unknown)
             {
                 return None;
             }
