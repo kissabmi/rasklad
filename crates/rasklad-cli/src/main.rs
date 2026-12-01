@@ -1,8 +1,10 @@
 use clap::{Parser, Subcommand};
 use rasklad_core::{classify, encode_text_as_strokes, Decision, Layout, RaskladConfig};
 use rasklad_ipc::{AgentStatus, ControlRequest, ControlResponse};
+#[cfg(target_os = "linux")]
 use serde::Serialize;
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -84,6 +86,7 @@ enum Commands {
     InstallGnomeExt,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct WaybarPayload {
     text: String,
