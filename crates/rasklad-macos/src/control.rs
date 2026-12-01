@@ -14,18 +14,26 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// Envelope delivered from IPC server -> worker, with optional reply & cancellation channel for
-/// actions whose actual result must be reported back to the CLI (`ConvertSelection`, etc.).
+/// Atomic commit/cancel handshake for synchronous `ConvertSelection` IPC calls:
+/// - `PENDING`: client is waiting, worker has not committed an irreversible mutation yet.
+/// - `COMMITTED`: worker won CAS immediately before AX write or `Cmd+V`; client waits for reply.
+/// - `CANCELLED`: client timed out first; worker must abort without mutating selection/clipboard.
+pub const CANCEL_STATE_PENDING: u8 = 0;
+pub const CANCEL_STATE_COMMITTED: u8 = 1;
+pub const CANCEL_STATE_CANCELLED: u8 = 2;
+
+/// Envelope delivered from IPC server -> worker, with optional reply & atomic commit/cancel
+/// handshake for actions whose actual result must be reported back to the CLI (`ConvertSelection`).
 pub struct ControlMessage {
     pub request: ControlRequest,
     pub reply: Option<SyncSender<ControlResponse>>,
-    pub cancelled: Option<Arc<AtomicBool>>,
+    pub cancel_state: Option<Arc<AtomicU8>>,
 }
 
 /// Guard keeping the exclusive single-instance `flock` alive for the lifetime of the agent.
@@ -163,12 +171,12 @@ fn handle_client(
             }
             ControlRequest::ConvertSelection => {
                 let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
-                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancel_state = Arc::new(AtomicU8::new(CANCEL_STATE_PENDING));
                 if tx
                     .send(ControlMessage {
                         request: ControlRequest::ConvertSelection,
                         reply: Some(reply_tx),
-                        cancelled: Some(Arc::clone(&cancelled)),
+                        cancel_state: Some(Arc::clone(&cancel_state)),
                     })
                     .is_err()
                 {
@@ -179,9 +187,27 @@ fn handle_client(
                     match reply_rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(r) => r,
                         Err(_) => {
-                            cancelled.store(true, Ordering::Release);
-                            ControlResponse::Error {
-                                message: "timed out waiting for selection conversion".into(),
+                            if cancel_state
+                                .compare_exchange(
+                                    CANCEL_STATE_PENDING,
+                                    CANCEL_STATE_CANCELLED,
+                                    Ordering::SeqCst,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                ControlResponse::Error {
+                                    message: "timed out waiting for selection conversion".into(),
+                                }
+                            } else {
+                                // Worker already committed AX write / Cmd+V -> wait briefly for its real result!
+                                reply_rx
+                                    .recv_timeout(Duration::from_secs(1))
+                                    .unwrap_or_else(|_| ControlResponse::Error {
+                                        message:
+                                            "timed out waiting for committed selection conversion"
+                                                .into(),
+                                    })
                             }
                         }
                     }
@@ -192,7 +218,7 @@ fn handle_client(
                 match tx.send(ControlMessage {
                     request: other,
                     reply: None,
-                    cancelled: None,
+                    cancel_state: None,
                 }) {
                     Ok(()) => ControlResponse::Ok { message: msg },
                     Err(_) => ControlResponse::Error {

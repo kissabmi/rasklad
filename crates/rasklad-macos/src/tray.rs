@@ -155,7 +155,7 @@ define_class!(
             let _ = self.ivars().ctrl_tx.send(ControlMessage {
                 request: ControlRequest::TogglePaused,
                 reply: None,
-                cancelled: None,
+                cancel_state: None,
             });
         }
 
@@ -164,7 +164,7 @@ define_class!(
             let _ = self.ivars().ctrl_tx.send(ControlMessage {
                 request: ControlRequest::ConvertSelection,
                 reply: None,
-                cancelled: None,
+                cancel_state: None,
             });
         }
 
@@ -173,7 +173,7 @@ define_class!(
             let _ = self.ivars().ctrl_tx.send(ControlMessage {
                 request: ControlRequest::IgnoreActiveApp,
                 reply: None,
-                cancelled: None,
+                cancel_state: None,
             });
         }
 
@@ -191,7 +191,7 @@ define_class!(
             let _ = self.ivars().ctrl_tx.send(ControlMessage {
                 request: ControlRequest::Shutdown,
                 reply: None,
-                cancelled: None,
+                cancel_state: None,
             });
         }
     }

@@ -8,6 +8,7 @@
 //!   single main-thread job, checks `setString_forType` return value, and restores saved plain text
 //!   ONLY after confirming target paste consumption while `changeCount` still belongs to our operation.
 
+use crate::control::{CANCEL_STATE_CANCELLED, CANCEL_STATE_COMMITTED, CANCEL_STATE_PENDING};
 use crate::focus::{
     is_secure_input_enabled, probe_focus_ax, read_ax_selected_text, read_ax_selection_state,
     try_replace_ax_selected_text, AxSelectionState, MacFocusSnapshot,
@@ -19,7 +20,7 @@ use objc2_foundation::NSString;
 use rasklad_core::{
     convert_selection_text_with_variant, AppProfile, FieldState, RaskladConfig, RuVariant,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -112,11 +113,44 @@ fn inspect_pasteboard_types(pb: &NSPasteboard) -> (bool, bool) {
     (concealed, only_plain)
 }
 
-fn check_not_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), String> {
-    if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+fn check_not_cancelled(cancel_state: Option<&AtomicU8>) -> Result<(), String> {
+    if cancel_state.is_some_and(|c| c.load(Ordering::Acquire) == CANCEL_STATE_CANCELLED) {
         return Err("selection conversion cancelled (caller timed out)".into());
     }
     Ok(())
+}
+
+/// Atomically claim the irreversible commit slot (`PENDING -> COMMITTED`) immediately before
+/// mutating the target text (AX write or `Cmd+V`). Guarantees mutual exclusion against an IPC
+/// timeout cancellation so the agent can NEVER mutate user text after the CLI already timed out!
+fn try_commit_mutation(cancel_state: Option<&AtomicU8>) -> Result<(), String> {
+    if let Some(state) = cancel_state {
+        if state
+            .compare_exchange(
+                CANCEL_STATE_PENDING,
+                CANCEL_STATE_COMMITTED,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err("selection conversion cancelled (caller timed out)".into());
+        }
+    }
+    Ok(())
+}
+
+/// Release a speculative commit back to `PENDING` if an AX-native attempt did not actually write
+/// and we are falling back to Path 2.
+fn uncommit_for_fallback(cancel_state: Option<&AtomicU8>) {
+    if let Some(state) = cancel_state {
+        let _ = state.compare_exchange(
+            CANCEL_STATE_COMMITTED,
+            CANCEL_STATE_PENDING,
+            Ordering::SeqCst,
+            Ordering::Acquire,
+        );
+    }
 }
 
 /// Execute serialized, fail-closed selected-text conversion.
@@ -126,13 +160,13 @@ pub fn convert_selected_text(
     config: &RaskladConfig,
     ru_variant: RuVariant,
     bound_focus: Option<&MacFocusSnapshot>,
-    cancelled: Option<&AtomicBool>,
+    cancel_state: Option<&AtomicU8>,
 ) -> Result<String, String> {
     let _guard = CLIPBOARD_LOCK
         .lock()
         .map_err(|_| "clipboard lock poisoned".to_string())?;
 
-    check_not_cancelled(cancelled)?;
+    check_not_cancelled(cancel_state)?;
     let focus_before = verify_allowed_target(broker, config, bound_focus)?;
 
     // Require confirmed AX selection so we never blindly copy/paste arbitrary clipboard state.
@@ -146,16 +180,18 @@ pub fn convert_selected_text(
     let (converted, _target) = convert_selection_text_with_variant(&ax_selected, None, ru_variant);
 
     // Path 1 (preferred): AX-native replacement — never touches NSPasteboard at all!
-    check_not_cancelled(cancelled)?;
+    // Atomically commit AFTER all blocking AX checks and RIGHT BEFORE the AX write!
     let live_before_ax = verify_allowed_target(broker, config, Some(&focus_before))?;
-    if read_ax_selected_text(&live_before_ax).as_deref() == Some(ax_selected.as_str())
-        && try_replace_ax_selected_text(&live_before_ax, &converted)
-    {
-        return Ok(converted);
+    if read_ax_selected_text(&live_before_ax).as_deref() == Some(ax_selected.as_str()) {
+        try_commit_mutation(cancel_state)?;
+        if try_replace_ax_selected_text(&live_before_ax, &converted) {
+            return Ok(converted);
+        }
+        uncommit_for_fallback(cancel_state);
     }
 
     // Path 2: Clipboard fallback — refuse BEFORE Cmd+C if existing clipboard cannot be fully restored!
-    check_not_cancelled(cancelled)?;
+    check_not_cancelled(cancel_state)?;
     let snap_before = broker.run_sync(snapshot_pasteboard_main)?;
     if !snap_before.restorable {
         return Err(
@@ -164,7 +200,7 @@ pub fn convert_selected_text(
         );
     }
 
-    check_not_cancelled(cancelled)?;
+    check_not_cancelled(cancel_state)?;
     if !send_cmd_copy_or_paste(true) {
         return Err("failed to post Cmd+C".into());
     }
@@ -195,15 +231,15 @@ pub fn convert_selected_text(
         );
     }
 
-    // Re-verify cancellation, exact target + selection before atomically writing converted text.
-    if check_not_cancelled(cancelled).is_err() {
-        restore_atomically(broker, copied.change_count, &snap_before);
-        return Err("selection conversion cancelled (caller timed out)".into());
-    }
+    // Re-verify exact target + selection, THEN cancellation before atomically writing clipboard.
     let live_before_write = verify_allowed_target(broker, config, Some(&focus_before))?;
     if read_ax_selected_text(&live_before_write).as_deref() != Some(ax_selected.as_str()) {
         restore_atomically(broker, copied.change_count, &snap_before);
         return Err("selection changed before clipboard write; aborted".into());
+    }
+    if check_not_cancelled(cancel_state).is_err() {
+        restore_atomically(broker, copied.change_count, &snap_before);
+        return Err("selection conversion cancelled (caller timed out)".into());
     }
 
     let converted_clone = converted.clone();
@@ -212,11 +248,8 @@ pub fn convert_selected_text(
         write_pasteboard_if_count_main(expected_copy_count, &converted_clone)
     })??;
 
-    // Re-verify cancellation, target, selection, AND clipboard ownership right before Cmd+V!
-    if check_not_cancelled(cancelled).is_err() {
-        restore_atomically(broker, our_change_count, &snap_before);
-        return Err("selection conversion cancelled (caller timed out)".into());
-    }
+    // Re-verify target, selection, AND clipboard ownership, THEN atomically commit (`PENDING -> COMMITTED`)
+    // RIGHT BEFORE posting Cmd+V so no timeout can race between AX/changeCount checks and Cmd+V!
     let live_before_paste = verify_allowed_target(broker, config, Some(&focus_before))?;
     if read_ax_selected_text(&live_before_paste).as_deref() != Some(ax_selected.as_str()) {
         restore_atomically(broker, our_change_count, &snap_before);
@@ -224,6 +257,10 @@ pub fn convert_selected_text(
     }
     if broker.run_sync(current_change_count_main)? != our_change_count {
         return Err("clipboard changed concurrently before Cmd+V; aborted".into());
+    }
+    if try_commit_mutation(cancel_state).is_err() {
+        restore_atomically(broker, our_change_count, &snap_before);
+        return Err("selection conversion cancelled (caller timed out)".into());
     }
 
     if !send_cmd_copy_or_paste(false) {

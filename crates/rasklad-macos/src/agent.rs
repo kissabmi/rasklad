@@ -5,7 +5,9 @@
 //!    probes live Secure Input + `CFEqual`-verified AX focus, coordinates TIS layout switch +
 //!    `CGEvent` injection, and strictly rolls back unconfirmed mutations.
 
-use crate::control::{send_control_request, spawn_control_server, ControlMessage};
+use crate::control::{
+    send_control_request, spawn_control_server, ControlMessage, CANCEL_STATE_CANCELLED,
+};
 use crate::ffi::{
     CGEventFlags, CGPreflightListenEventAccess, CGPreflightPostEventAccess,
     K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
@@ -205,6 +207,7 @@ fn run_worker_loop(
     }
 
     let mut undo_armed = false;
+    let mut last_closed_hold_id: u64 = 0;
     let mut last_poll = Instant::now();
     let mut last_tray_key: (String, bool, Option<String>) = (String::new(), false, None);
 
@@ -264,9 +267,9 @@ fn run_worker_loop(
                 }
                 ControlRequest::ConvertSelection => {
                     if msg
-                        .cancelled
+                        .cancel_state
                         .as_ref()
-                        .is_some_and(|c| c.load(Ordering::Acquire))
+                        .is_some_and(|c| c.load(Ordering::Acquire) == CANCEL_STATE_CANCELLED)
                     {
                         continue;
                     }
@@ -275,7 +278,7 @@ fn run_worker_loop(
                         engine.config(),
                         engine.ru_variant(),
                         None,
-                        msg.cancelled.as_deref(),
+                        msg.cancel_state.as_deref(),
                     );
                     if let Some(reply_tx) = msg.reply {
                         let resp = match res {
@@ -340,6 +343,7 @@ fn run_worker_loop(
                     } else {
                         drain_queued_discard_for(&mut consumers, hold_id);
                     }
+                    last_closed_hold_id = last_closed_hold_id.max(hold_id);
                 }
                 TapEvent::Key {
                     keycode,
@@ -371,6 +375,7 @@ fn run_worker_loop(
                                 &mut consumers,
                                 &mut engine,
                             );
+                            last_closed_hold_id = last_closed_hold_id.max(hid);
                         }
                         continue;
                     }
@@ -401,6 +406,7 @@ fn run_worker_loop(
                             preferred_ru_id.as_deref(),
                             &mut undo_armed,
                         );
+                        last_closed_hold_id = last_closed_hold_id.max(hid);
                     } else {
                         match action {
                             EngineAction::Pass => {}
@@ -438,12 +444,24 @@ fn run_worker_loop(
             ));
         }
 
-        // 2b. Rescue any late-arriving queued physical keys pushed by a preempted tap callback
-        // after a previous hold finished closing (replay if same focus_epoch & target, else drop).
-        if !tap_shared.replaying_active.load(Ordering::Acquire) && !consumers.queue_rx.is_empty() {
+        // 2b. Rescue ONLY late-arriving queued physical keys from ALREADY-CLOSED holds
+        // (`q.hold_id <= last_closed_hold_id`), NEVER touching keys queued for a newer active hold!
+        if last_closed_hold_id > 0
+            && consumers
+                .queue_rx
+                .peek()
+                .is_ok_and(|q| q.hold_id <= last_closed_hold_id)
+        {
             let cur_epoch = tap_shared.focus_epoch.load(Ordering::Acquire);
-            let same = verify_target_only(&broker, &live_focus);
-            rescue_orphaned_queued_keys(&mut consumers, cur_epoch, same, &mut engine);
+            let same = verify_target_only(&broker, &live_focus)
+                && tap_shared.focus_epoch.load(Ordering::Acquire) == cur_epoch;
+            rescue_orphaned_queued_keys(
+                &mut consumers,
+                last_closed_hold_id,
+                cur_epoch,
+                same,
+                &mut engine,
+            );
         }
 
         // 3. Periodically refresh Secure Input, AX focus, TIS input source, status, and menu bar.
@@ -903,14 +921,20 @@ fn drain_queued_discard_for(consumers: &mut TapConsumers, hold_id: u64) {
 
 fn rescue_orphaned_queued_keys(
     consumers: &mut TapConsumers,
+    max_closed_hold_id: u64,
     cur_epoch: u64,
     same_target: bool,
     engine: &mut Engine,
 ) {
     let mut replay_batch: Vec<QueuedMacKey> = Vec::new();
-    while let Ok(q) = consumers.queue_rx.pop() {
-        if same_target && q.focus_epoch == cur_epoch {
-            replay_batch.push(q);
+    while let Ok(q) = consumers.queue_rx.peek() {
+        if q.hold_id > max_closed_hold_id {
+            break;
+        }
+        if let Ok(item) = consumers.queue_rx.pop() {
+            if same_target && item.focus_epoch == cur_epoch {
+                replay_batch.push(item);
+            }
         }
     }
     if replay_batch.is_empty() {
