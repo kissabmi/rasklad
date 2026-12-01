@@ -293,22 +293,24 @@ pub fn read_ax_selected_text(snapshot: &MacFocusSnapshot) -> Option<String> {
 }
 
 /// Read-only check whether `AXSelectedText` is settable on the verified element.
-pub fn is_ax_selected_text_settable(snapshot: &MacFocusSnapshot) -> bool {
+/// Returns `Some(true)` if settable, `Some(false)` if explicitly read-only (`K_AX_ERROR_SUCCESS`
+/// with `settable == 0`), and `None` on AX errors, Secure Input, or untrusted state (fail-closed!).
+pub fn ax_selected_text_settable(snapshot: &MacFocusSnapshot) -> Option<bool> {
     if snapshot.secure_input || !snapshot.ax_trusted {
-        return false;
+        return None;
     }
-    let Some(ref elem) = snapshot.element else {
-        return false;
-    };
+    let elem = snapshot.element.as_ref()?;
     let elem_ref = elem.as_mut_ptr() as AXUIElementRef;
     unsafe {
-        let Some(k_sel) = cf_string("AXSelectedText") else {
-            return false;
-        };
+        let k_sel = cf_string("AXSelectedText")?;
         let mut settable: u8 = 0;
-        AXUIElementIsAttributeSettable(elem_ref, k_sel.as_ptr() as CFStringRef, &mut settable)
+        if AXUIElementIsAttributeSettable(elem_ref, k_sel.as_ptr() as CFStringRef, &mut settable)
             == K_AX_ERROR_SUCCESS
-            && settable != 0
+        {
+            Some(settable != 0)
+        } else {
+            None
+        }
     }
 }
 

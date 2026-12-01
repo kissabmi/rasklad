@@ -10,7 +10,7 @@
 
 use crate::control::{CANCEL_STATE_CANCELLED, CANCEL_STATE_COMMITTED, CANCEL_STATE_PENDING};
 use crate::focus::{
-    is_ax_selected_text_settable, is_secure_input_enabled, probe_focus_ax, read_ax_selected_text,
+    ax_selected_text_settable, is_secure_input_enabled, probe_focus_ax, read_ax_selected_text,
     read_ax_selection_state, set_ax_selected_text, AxSelectionState, MacFocusSnapshot,
 };
 use crate::inject::send_cmd_copy_or_paste;
@@ -168,17 +168,26 @@ pub fn convert_selected_text(
     let (converted, _target) = convert_selection_text_with_variant(&ax_selected, None, ru_variant);
 
     // Path 1 (preferred): AX-native replacement — never touches NSPasteboard at all!
-    // Perform read-only settable probe FIRST, then monotonically commit (`PENDING -> COMMITTED`)
-    // RIGHT BEFORE `AXUIElementSetAttributeValue` (never falling back after commit!).
+    // Require unchanged selection first, then distinguish settable (`Some(true)`), explicitly
+    // read-only (`Some(false)` -> Path 2 fallback), and AX query error (`None` -> fail-closed!).
     let live_before_ax = verify_allowed_target(broker, config, Some(&focus_before))?;
-    if read_ax_selected_text(&live_before_ax).as_deref() == Some(ax_selected.as_str())
-        && is_ax_selected_text_settable(&live_before_ax)
-    {
-        try_commit_mutation(cancel_state)?;
-        if set_ax_selected_text(&live_before_ax, &converted) {
-            return Ok(converted);
+    if read_ax_selected_text(&live_before_ax).as_deref() != Some(ax_selected.as_str()) {
+        return Err("selection changed before conversion; aborted".into());
+    }
+    match ax_selected_text_settable(&live_before_ax) {
+        Some(true) => {
+            try_commit_mutation(cancel_state)?;
+            if set_ax_selected_text(&live_before_ax, &converted) {
+                return Ok(converted);
+            }
+            return Err("AXSelectedText write failed on settable control".into());
         }
-        return Err("AXSelectedText write failed on settable control".into());
+        Some(false) => {}
+        None => {
+            return Err(
+                "AXUIElementIsAttributeSettable failed; refusing clipboard fallback".into(),
+            );
+        }
     }
 
     // Path 2: Clipboard fallback — refuse BEFORE Cmd+C if existing clipboard cannot be fully restored!

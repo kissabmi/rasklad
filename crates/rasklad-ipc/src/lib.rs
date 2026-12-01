@@ -29,7 +29,7 @@ pub fn agent_control_socket_path() -> PathBuf {
             }
         }
         let uid = unsafe { libc::geteuid() };
-        return PathBuf::from(format!("/tmp/rasklad-{uid}")).join("agent.sock");
+        PathBuf::from(format!("/tmp/rasklad-{uid}")).join("agent.sock")
     }
     #[cfg(not(target_os = "macos"))]
     {
