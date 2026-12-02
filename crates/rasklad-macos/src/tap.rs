@@ -222,6 +222,7 @@ struct TapContext {
     watchdog_ok: bool,
     suppress_up_kc: Option<u16>,
     hold_started_at: Option<Instant>,
+    hold_started_id: u64,
     next_hold_id: u64,
     last_flags: CGEventFlags,
     last_reenable_attempt: Instant,
@@ -247,6 +248,7 @@ pub fn run_tap_thread(shared: Arc<TapShared>, producers: TapProducers) {
         watchdog_ok: false,
         suppress_up_kc: None,
         hold_started_at: None,
+        hold_started_id: 0,
         next_hold_id: 1,
         last_flags: 0,
         last_reenable_attempt: Instant::now() - Duration::from_secs(10),
@@ -374,18 +376,33 @@ unsafe extern "C" fn watchdog_timer_callback(_timer: CFRunLoopTimerRef, info: *m
     // 2. Enforce independent hold deadline even when no subsequent key arrives.
     if !ctx.shared.replaying_active.load(Ordering::Acquire) {
         ctx.hold_started_at = None;
+        ctx.hold_started_id = 0;
         return;
     }
     if let Some(started) = ctx.hold_started_at {
         if started.elapsed() >= HOLD_DEADLINE {
-            let hid = ctx.shared.active_hold_id.swap(0, Ordering::SeqCst);
-            ctx.shared.closing_hold_id.store(0, Ordering::SeqCst);
-            ctx.shared.replaying_active.store(false, Ordering::SeqCst);
-            ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
+            let expected = ctx.hold_started_id;
             ctx.hold_started_at = None;
+            ctx.hold_started_id = 0;
             ctx.suppress_up_kc = None;
-            if hid != 0 {
-                let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
+            if expected != 0
+                && ctx
+                    .shared
+                    .active_hold_id
+                    .compare_exchange(expected, 0, Ordering::SeqCst, Ordering::Acquire)
+                    .is_ok()
+            {
+                let _ = ctx.shared.closing_hold_id.compare_exchange(
+                    expected,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                );
+                ctx.shared.replaying_active.store(false, Ordering::SeqCst);
+                ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
+                let _ = ctx
+                    .event_tx
+                    .push(TapEvent::HoldTimedOut { hold_id: expected });
             }
         }
     }
@@ -415,6 +432,7 @@ unsafe extern "C" fn tap_callback(
         ctx.shared.replaying_active.store(false, Ordering::Release);
         ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
         ctx.hold_started_at = None;
+        ctx.hold_started_id = 0;
         ctx.suppress_up_kc = None;
         ctx.last_flags = 0;
 
@@ -516,6 +534,7 @@ unsafe extern "C" fn tap_callback(
                 ctx.shared.replaying_active.store(false, Ordering::SeqCst);
                 ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
                 ctx.hold_started_at = None;
+                ctx.hold_started_id = 0;
                 if hid != 0 {
                     let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
                 }
@@ -526,6 +545,7 @@ unsafe extern "C" fn tap_callback(
             ctx.shared.replaying_active.store(false, Ordering::SeqCst);
             ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
             ctx.hold_started_at = None;
+            ctx.hold_started_id = 0;
             if hid != 0 {
                 let _ = ctx.event_tx.push(TapEvent::HoldTimedOut { hold_id: hid });
             }
@@ -581,6 +601,7 @@ unsafe extern "C" fn tap_callback(
         let hold_id = ctx.next_hold_id;
         ctx.next_hold_id = ctx.next_hold_id.wrapping_add(1).max(1);
         ctx.hold_started_at = Some(now);
+        ctx.hold_started_id = hold_id;
         ctx.suppress_up_kc = Some(keycode);
         ctx.shared.closing_hold_id.store(0, Ordering::Release);
         ctx.shared.active_hold_id.store(hold_id, Ordering::Release);
@@ -605,6 +626,7 @@ unsafe extern "C" fn tap_callback(
         ctx.shared.active_hold_id.store(0, Ordering::Release);
         ctx.shared.replaying_active.store(false, Ordering::Release);
         ctx.hold_started_at = None;
+        ctx.hold_started_id = 0;
         ctx.suppress_up_kc = None;
     }
 

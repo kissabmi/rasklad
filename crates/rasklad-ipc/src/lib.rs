@@ -57,6 +57,31 @@ pub struct ReplayStroke {
     pub shift: bool,
 }
 
+/// Outcome of the replacement output phase itself (backspaces + optional CapsLock toggle +
+/// replacement strokes + optional trigger), strictly separated from queued-tail replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceOutcome {
+    /// Rejected or aborted BEFORE emitting any Backspace / replacement keystroke.
+    AbortedBeforeOutput,
+    /// Aborted mid-burst AFTER at least one Backspace / replacement keystroke was emitted.
+    PartialOutput,
+    /// All backspaces, replacement strokes, and the replacement trigger (if any) were emitted.
+    Completed,
+}
+
+impl ReplaceOutcome {
+    /// Resolve effective outcome from wire fields (preserving compatibility if `outcome` is omitted).
+    #[inline]
+    pub const fn from_wire(applied: bool, outcome: Option<Self>) -> Self {
+        match outcome {
+            Some(o) => o,
+            None if applied => Self::Completed,
+            None => Self::AbortedBeforeOutput,
+        }
+    }
+}
+
 /// Messages sent from privileged `rasklad helper` -> unprivileged `rasklad agent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -73,8 +98,16 @@ pub enum HelperEvent {
         capslock: bool,
     },
     /// Confirmation sent by helper after handling `AgentCommand::ExecuteReplace`.
-    /// Agent MUST only arm Undo / commit replacement count when `applied == true`.
-    ReplaceResult { hold_id: u64, applied: bool },
+    /// `applied` is `true` iff the replacement itself completed (`outcome == Some(Completed)`),
+    /// and is NEVER turned into `false` by a subsequent abort during queued-tail replay.
+    ReplaceResult {
+        hold_id: u64,
+        applied: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ReplaceOutcome>,
+        #[serde(default)]
+        queue_aborted: bool,
+    },
     /// Mouse or touchpad button click observed passively (resets word buffer).
     PointerClick,
     /// `SYN_DROPPED` occurred and helper reconciled physical/virtual key states via `EVIOCGKEY`.
@@ -349,5 +382,41 @@ mod tests {
         let mut decoded: Vec<AgentCommand> = Vec::new();
         reader.read_available(&mut chunked, &mut decoded).unwrap();
         assert_eq!(decoded, vec![cmd1, cmd2]);
+    }
+
+    #[test]
+    fn replace_result_roundtrip_and_legacy_compat() {
+        let ev = HelperEvent::ReplaceResult {
+            hold_id: 9,
+            applied: true,
+            outcome: Some(ReplaceOutcome::Completed),
+            queue_aborted: true,
+        };
+        let mut raw = Vec::new();
+        write_frame(&mut raw, &ev).unwrap();
+        let mut cur = Cursor::new(raw);
+        assert_eq!(read_frame::<_, HelperEvent>(&mut cur).unwrap(), Some(ev));
+
+        // Legacy frame without `outcome` / `queue_aborted` still decodes cleanly.
+        let legacy: HelperEvent =
+            serde_json::from_str(r#"{"type":"replace_result","hold_id":5,"applied":true}"#)
+                .unwrap();
+        match legacy {
+            HelperEvent::ReplaceResult {
+                hold_id,
+                applied,
+                outcome,
+                queue_aborted,
+            } => {
+                assert_eq!(hold_id, 5);
+                assert!(applied);
+                assert_eq!(
+                    ReplaceOutcome::from_wire(applied, outcome),
+                    ReplaceOutcome::Completed
+                );
+                assert!(!queue_aborted);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

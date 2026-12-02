@@ -14,16 +14,16 @@ use crate::hook::{
     POLICY_HOLD_CTRL_SHIFT_Z, POLICY_HOLD_ENTER, POLICY_HOLD_PAUSE, POLICY_HOLD_SPACE,
     POLICY_UIPI_BLOCKED,
 };
-use crate::inject::{send_queued_keys, send_replacement, trigger_to_vk, QueuedWinKey};
+use crate::inject::{build_replacement_inputs, send_batch, send_queued_keys, trigger_to_vk};
 use crate::layout::{current_layout_for_thread, find_installed_hkls, switch_window_layout};
 use crate::selection::convert_selected_text;
 use crate::tray::WinTrayHandle;
 use rasklad_core::{
-    AppProfile, Engine, EngineAction, FieldState, LanguageModels, Layout, ModifierState,
-    PhysicalKey, RaskladConfig,
+    load_undo_once_words, save_undo_once_words, AppProfile, Engine, EngineAction, FieldState,
+    LanguageModels, Layout, ModifierState, PhysicalKey, RaskladConfig,
 };
 use rasklad_ipc::{AgentStatus, ControlRequest};
-use std::sync::atomic::Ordering;
+use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -41,6 +41,7 @@ pub fn run_agent(opts: WinAgentOptions) -> Result<(), String> {
     let _ = LanguageModels::global();
 
     let config_path = RaskladConfig::default_path();
+    let undo_state_path = RaskladConfig::undo_state_path_for(&config_path);
     let config = RaskladConfig::load_or_default(&config_path)
         .map_err(|e| format!("failed to load config {}: {e}", config_path.display()))?;
     let show_tray = config.show_tray && !opts.no_tray;
@@ -59,6 +60,9 @@ pub fn run_agent(opts: WinAgentOptions) -> Result<(), String> {
 
     // Apply the starting window's profile & FieldState BEFORE installing hooks!
     let mut engine = Engine::new(config.clone(), initial_layout, true);
+    if engine.config().auto_learn_on_undo {
+        engine.seed_prior_undo_words(load_undo_once_words(&undo_state_path));
+    }
     engine.set_focus(live_focus.app_id.as_deref(), live_focus.field_state);
 
     let (event_tx, event_rx) = mpsc::channel::<HookEvent>();
@@ -149,10 +153,12 @@ pub fn run_agent(opts: WinAgentOptions) -> Result<(), String> {
                     }
                 }
                 ControlRequest::ReloadConfig => {
-                    if let Ok(new_cfg) =
-                        RaskladConfig::load_or_default(&RaskladConfig::default_path())
-                    {
+                    if let Ok(new_cfg) = RaskladConfig::load_or_default(&config_path) {
+                        let learn = new_cfg.auto_learn_on_undo;
                         engine.update_config(new_cfg, live_focus.app_id.as_deref());
+                        if learn {
+                            engine.seed_prior_undo_words(load_undo_once_words(&undo_state_path));
+                        }
                         undo_armed = false;
                     }
                 }
@@ -221,9 +227,24 @@ pub fn run_agent(opts: WinAgentOptions) -> Result<(), String> {
                             &uia,
                             self_integrity_rid,
                             &mut undo_armed,
+                            &config_path,
+                            &undo_state_path,
                         );
-                    } else if matches!(action, EngineAction::ConvertSelection) {
-                        let _ = convert_selected_text();
+                    } else {
+                        match action {
+                            EngineAction::Pass => {}
+                            EngineAction::ConvertSelection => {
+                                let _ = convert_selected_text();
+                            }
+                            EngineAction::Replace(_) => {
+                                engine.rollback_unconfirmed_replacement(layout_before);
+                                undo_armed = false;
+                            }
+                            EngineAction::Undo(_) => {
+                                engine.rollback_unconfirmed_undo(layout_before, false);
+                                undo_armed = false;
+                            }
+                        }
                     }
                 }
             }
@@ -244,7 +265,7 @@ pub fn run_agent(opts: WinAgentOptions) -> Result<(), String> {
                 engine.set_field_state(next_focus.field_state);
             }
             if let Some(l) = live_layout {
-                if !bridge.replaying_active.load(Ordering::Acquire) && engine.layout() != l {
+                if !bridge.is_replaying() && engine.layout() != l {
                     engine.set_layout(l, true);
                 }
             }
@@ -286,6 +307,8 @@ fn handle_held_event(
     uia: &UiaGuard,
     self_integrity_rid: u32,
     undo_armed: &mut bool,
+    config_path: &Path,
+    undo_state_path: &Path,
 ) {
     let strict_password_guard = engine.config().strict_password_guard;
     let check_target_still_valid = |check_password: bool| -> Option<FocusSnapshot> {
@@ -311,10 +334,14 @@ fn handle_held_event(
         EngineAction::Pass => {
             *undo_armed = false;
             let still_same = check_target_still_valid(false).is_some();
-            // Never emit delayed Enter into a newly focused window!
+            // Never emit delayed Enter into a newly focused window, and never emit a stale
+            // trigger if the hold already expired on the hook watchdog!
             let drop_enter = !still_same && trigger_vk == VK_RETURN.0;
-            if still_same || !drop_enter {
-                let _ = send_replacement(0, "", &[], false, Some(trigger_vk), false);
+            if (still_same || !drop_enter) && bridge.try_claim_for_replay(hold_id) {
+                let inputs = build_replacement_inputs(0, "", &[], false, Some(trigger_vk), false);
+                if bridge.is_replaying_hold(hold_id) {
+                    let _ = send_batch(&inputs);
+                }
             }
             drain_and_feed_queued(bridge, engine, drop_enter, hold_id);
         }
@@ -335,6 +362,7 @@ fn handle_held_event(
 
             let mut applied = false;
             let mut partial_sent = false;
+            let mut switched_hkl = false;
             if let Some(live) = check_target_still_valid(true) {
                 let mut hkl_ok = true;
                 if plan.switch_layout {
@@ -346,12 +374,18 @@ fn handle_held_event(
                         use_scancodes,
                     )
                     .unwrap_or(false);
+                    switched_hkl = hkl_ok;
                 }
 
-                // Re-verify target window AND password state RIGHT BEFORE SendInput!
-                if check_target_still_valid(true).is_some() && (!use_scancodes || hkl_ok) {
+                // Re-verify target window, password state, AND atomically claim `Replaying`
+                // under `HoldQueue` RIGHT BEFORE `SendInput` so an expired hold NEVER sends
+                // Backspace over newly typed keys!
+                if check_target_still_valid(true).is_some()
+                    && (!use_scancodes || hkl_ok)
+                    && bridge.try_claim_for_replay(hold_id)
+                {
                     let trig_vk = plan.trigger.and_then(trigger_to_vk);
-                    let res = send_replacement(
+                    let inputs = build_replacement_inputs(
                         plan.backspaces,
                         &plan.replacement_text,
                         &plan.replacement_strokes,
@@ -359,19 +393,45 @@ fn handle_held_event(
                         trig_vk,
                         plan.toggle_capslock,
                     );
-                    applied = res.complete();
-                    partial_sent = res.sent > 0 && !res.complete();
+                    // Re-verify immediately before `send_batch` in case the hard deadline
+                    // expired `Replaying(hold_id)` -> `Idle` while preparing the batch!
+                    if bridge.is_replaying_hold(hold_id) {
+                        let res = send_batch(&inputs);
+                        applied = res.complete();
+                        partial_sent = res.sent > 0 && !res.complete();
+                    }
                 }
             }
 
             if !applied {
+                if !partial_sent && switched_hkl {
+                    if let Some(live) = check_target_still_valid(false) {
+                        let _ = switch_window_layout(
+                            HWND(live.hwnd_fg as *mut _),
+                            HWND(live.hwnd_focus as *mut _),
+                            live.thread_id,
+                            layout_before,
+                            false,
+                        );
+                    }
+                }
                 engine.rollback_unconfirmed_replacement(layout_before);
                 *undo_armed = false;
                 let still_same = check_target_still_valid(false).is_some();
                 let drop_enter = !still_same && trigger_vk == VK_RETURN.0;
-                // Only re-emit original suppressed Space if ZERO SendInput events were sent and focus is unchanged!
-                if !partial_sent && still_same && !plan.is_manual && trigger_vk == VK_SPACE.0 {
-                    let _ = send_replacement(0, "", &[], false, Some(trigger_vk), false);
+                // Only re-emit original suppressed Space if hold is still active (not expired),
+                // ZERO SendInput events were sent, and focus is unchanged!
+                if !partial_sent
+                    && still_same
+                    && !plan.is_manual
+                    && trigger_vk == VK_SPACE.0
+                    && (bridge.is_replaying_hold(hold_id) || bridge.try_claim_for_replay(hold_id))
+                {
+                    let inputs =
+                        build_replacement_inputs(0, "", &[], false, Some(trigger_vk), false);
+                    if bridge.is_replaying_hold(hold_id) {
+                        let _ = send_batch(&inputs);
+                    }
                 }
                 drain_and_feed_queued(bridge, engine, drop_enter || !still_same, hold_id);
             } else {
@@ -381,18 +441,24 @@ fn handle_held_event(
         }
         EngineAction::Undo(plan) => {
             *undo_armed = false;
+            let mut applied = false;
+            let mut partial_sent = false;
+            let mut switched_hkl = false;
             if let Some(live) = check_target_still_valid(true) {
-                let _ = switch_window_layout(
+                switched_hkl = switch_window_layout(
                     HWND(live.hwnd_fg as *mut _),
                     HWND(live.hwnd_focus as *mut _),
                     live.thread_id,
                     plan.target_layout,
                     false,
-                );
-                // Re-verify focus AFTER waiting on HKL switch so Undo NEVER sends Backspace to a new window!
-                if check_target_still_valid(true).is_some() {
+                )
+                .unwrap_or(false);
+                // Re-verify focus AND atomically claim `Replaying` in `HoldQueue` right before
+                // `SendInput` so Undo NEVER sends Backspace after hold expiration or focus change!
+                if check_target_still_valid(true).is_some() && bridge.try_claim_for_replay(hold_id)
+                {
                     let trig_vk = plan.trigger.and_then(trigger_to_vk);
-                    let res = send_replacement(
+                    let inputs = build_replacement_inputs(
                         plan.backspaces,
                         &plan.restore_text,
                         &plan.restore_strokes,
@@ -400,10 +466,45 @@ fn handle_held_event(
                         trig_vk,
                         plan.toggle_capslock,
                     );
-                    if res.complete() && plan.persist_ignore_word.is_some() {
-                        let _ = engine.config().save(&RaskladConfig::default_path());
+                    if bridge.is_replaying_hold(hold_id) {
+                        let res = send_batch(&inputs);
+                        applied = res.complete();
+                        partial_sent = res.sent > 0 && !res.complete();
                     }
                 }
+            }
+            if applied {
+                if let Some(ref w) = plan.persist_ignore_word {
+                    match engine.config().save(config_path) {
+                        Ok(()) => {
+                            let _ =
+                                save_undo_once_words(undo_state_path, &engine.undo_once_words());
+                        }
+                        Err(e) => {
+                            engine.keep_word_in_undo_once(w);
+                            tracing::warn!(
+                                path = %config_path.display(),
+                                err = %e,
+                                "failed to save config.toml after repeated Undo; keeping word in undo_state.toml"
+                            );
+                        }
+                    }
+                } else if engine.config().auto_learn_on_undo {
+                    let _ = save_undo_once_words(undo_state_path, &engine.undo_once_words());
+                }
+            } else {
+                if !partial_sent && switched_hkl {
+                    if let Some(live) = check_target_still_valid(false) {
+                        let _ = switch_window_layout(
+                            HWND(live.hwnd_fg as *mut _),
+                            HWND(live.hwnd_focus as *mut _),
+                            live.thread_id,
+                            layout_before,
+                            false,
+                        );
+                    }
+                }
+                engine.rollback_unconfirmed_undo(layout_before, false);
             }
             drain_and_feed_queued(bridge, engine, false, hold_id);
         }
@@ -411,13 +512,10 @@ fn handle_held_event(
 }
 
 /// Keep `replaying_active` asserted UNTIL every queued user key has been replayed via `SendInput`
-/// AND fed back into `Engine` so Backspace/typing after replacement stays 100% in sync!
+/// AND fed back into `Engine`, closing the queue and verifying emptiness atomically under the
+/// same mutex (`drain_or_finish`)!
 fn drain_and_feed_queued(bridge: &HookBridge, engine: &mut Engine, drop_enter: bool, hold_id: u64) {
-    loop {
-        let batch: Vec<QueuedWinKey> = bridge.drain_queued_keys();
-        if batch.is_empty() {
-            break;
-        }
+    while let Some(batch) = bridge.drain_or_finish(hold_id) {
         let _ = send_queued_keys(&batch, drop_enter);
         let now = Instant::now();
         for q in batch {
@@ -432,7 +530,6 @@ fn drain_and_feed_queued(bridge: &HookBridge, engine: &mut Engine, drop_enter: b
             }
         }
     }
-    bridge.finish_replay(hold_id);
 }
 
 fn compute_policy_bits(engine: &Engine, focus: &FocusSnapshot, undo_armed: bool) -> u32 {

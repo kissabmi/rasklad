@@ -7,12 +7,13 @@ use crate::backends::x11::X11Backend;
 use crate::backends::{detect_backend, BackendEvent, DesktopBackend, WindowInfo};
 use crate::tray::{TrayHandle, TrayState};
 use rasklad_core::{
-    AppProfile, Engine, EngineAction, FieldState, Layout, ModifierState, PhysicalKey, RaskladConfig,
+    load_undo_once_words, save_undo_once_words, AppProfile, Engine, EngineAction, FieldState,
+    Layout, ModifierState, PhysicalKey, RaskladConfig, UndoLearnOutcome,
 };
 use rasklad_ipc::{
     agent_control_socket_path, read_frame, write_frame, AgentCommand, AgentStatus, ControlRequest,
-    ControlResponse, FrameReader, HelperEvent, HelperStatus, ReadFramesStatus, ReplayStroke,
-    DEFAULT_HELPER_SOCKET,
+    ControlResponse, FrameReader, HelperEvent, HelperStatus, ReadFramesStatus, ReplaceOutcome,
+    ReplayStroke, DEFAULT_HELPER_SOCKET,
 };
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -89,10 +90,30 @@ pub struct AgentOptions {
     pub helper_socket: Option<String>,
 }
 
-struct PendingReplace {
-    hold_id: u64,
-    layout_before: Layout,
-    should_arm_undo: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingHelperOp {
+    Replace {
+        hold_id: u64,
+        layout_before: Layout,
+        switched_layout: bool,
+        expected_window_id: Option<String>,
+        should_arm_undo: bool,
+    },
+    Undo {
+        hold_id: u64,
+        layout_before: Layout,
+        switched_layout: bool,
+        expected_window_id: Option<String>,
+        learn_word: Option<String>,
+    },
+}
+
+impl PendingHelperOp {
+    fn hold_id(&self) -> u64 {
+        match *self {
+            Self::Replace { hold_id, .. } | Self::Undo { hold_id, .. } => hold_id,
+        }
+    }
 }
 
 pub fn run_agent(opts: AgentOptions) -> Result<(), String> {
@@ -187,7 +208,13 @@ fn run_helper_backed_loop(
     let caps = backend.capabilities();
     let initial_layout = backend.current_layout().unwrap_or(Layout::En);
     let can_auto = caps.can_read_layout && caps.can_set_layout;
+    let config_path = RaskladConfig::default_path();
+    let undo_state_path = RaskladConfig::undo_state_path_for(&config_path);
     let mut engine = Engine::new(config, initial_layout, can_auto);
+    engine.set_defer_undo_learning(true);
+    if engine.config().auto_learn_on_undo {
+        engine.seed_prior_undo_words(load_undo_once_words(&undo_state_path));
+    }
     let atspi = AtspiMonitor::start();
 
     let mut active_app: Option<String> = None;
@@ -199,7 +226,7 @@ fn run_helper_backed_loop(
     let mut last_backend_poll = Instant::now() - Duration::from_secs(1);
     let mut last_policy_sent = (false, false, false, false, None::<u16>, false);
     let mut undo_armed = false;
-    let mut pending_replace: Option<PendingReplace> = None;
+    let mut pending_op: Option<PendingHelperOp> = None;
 
     if let Some(win) = backend.active_window() {
         apply_window_focus(
@@ -267,10 +294,12 @@ fn run_helper_backed_loop(
                     }
                 }
                 ControlRequest::ReloadConfig => {
-                    if let Ok(new_cfg) =
-                        RaskladConfig::load_or_default(&RaskladConfig::default_path())
-                    {
+                    if let Ok(new_cfg) = RaskladConfig::load_or_default(&config_path) {
+                        let learn = new_cfg.auto_learn_on_undo;
                         engine.update_config(new_cfg, active_app.as_deref());
+                        if learn {
+                            engine.seed_prior_undo_words(load_undo_once_words(&undo_state_path));
+                        }
                         undo_armed = false;
                     }
                 }
@@ -329,6 +358,7 @@ fn run_helper_backed_loop(
         }
 
         // 4. Sync helper hold policy (only hold Enter when focus window_id is reliably verifiable!).
+        let mut disconnect = false;
         let can_hold_enter_now = can_auto && active_window_id.is_some();
         let desired_policy = compute_hold_policy(&engine, can_auto, can_hold_enter_now, undo_armed);
         if desired_policy != last_policy_sent {
@@ -344,13 +374,14 @@ fn run_helper_backed_loop(
                 if send_helper_cmd(stream, &cmd).is_ok() {
                     last_policy_sent = desired_policy;
                 } else {
-                    helper_stream = None;
+                    // Do NOT drop `helper_stream` yet: Step 5 below drains any already-buffered
+                    // `ReplaceResult::Completed` before finalizing disconnect!
+                    disconnect = true;
                 }
             }
         }
 
         // 5. Read complete frames from helper via stateful FrameReader (never tears across WouldBlock!).
-        let mut disconnect = false;
         let mut pending_events = Vec::new();
         if let Some(ref mut stream) = helper_stream {
             match helper_reader.read_available::<_, HelperEvent>(stream, &mut pending_events) {
@@ -363,10 +394,10 @@ fn run_helper_backed_loop(
             }
         }
         if disconnect {
+            // Detach the closed socket immediately so events processed below cannot write to it,
+            // but process ALL already-decoded frames (e.g. `ReplaceResult::Completed`) BEFORE
+            // rolling back any remaining unconfirmed `pending_op` on disconnect!
             helper_stream = None;
-            engine.clear_all_buffers();
-            undo_armed = false;
-            pending_replace = None;
         }
 
         for ev in pending_events {
@@ -378,18 +409,25 @@ fn run_helper_backed_loop(
                         engine.set_layout(l, false);
                     }
                 }
-                HelperEvent::ReplaceResult { hold_id, applied } => {
-                    if let Some(pr) = pending_replace.take() {
-                        if pr.hold_id == hold_id {
-                            if applied {
-                                undo_armed = pr.should_arm_undo;
-                            } else {
-                                // Helper rejected an expired/aborted hold -> roll back Engine state so Undo NEVER fires!
-                                engine.rollback_unconfirmed_replacement(pr.layout_before);
-                                undo_armed = false;
-                            }
-                        }
-                    }
+                HelperEvent::ReplaceResult {
+                    hold_id,
+                    applied,
+                    outcome,
+                    queue_aborted,
+                } => {
+                    dispatch_replace_result(
+                        &mut pending_op,
+                        hold_id,
+                        applied,
+                        outcome,
+                        queue_aborted,
+                        &mut engine,
+                        backend,
+                        proxy_name.as_deref(),
+                        &mut undo_armed,
+                        &config_path,
+                        &undo_state_path,
+                    );
                 }
                 HelperEvent::PointerClick => {
                     engine.on_pointer_or_external_reset();
@@ -457,14 +495,45 @@ fn run_helper_backed_loop(
                             &active_window_id,
                             &mut undo_armed,
                         );
-                        pending_replace = next_pending;
                         let mut sent_ok = false;
                         if let Some(ref mut stream) = helper_stream {
                             if send_helper_cmd(stream, &cmd).is_ok() {
                                 sent_ok = true;
                             } else {
-                                helper_stream = None;
+                                disconnect = true;
                             }
+                        }
+                        if disconnect {
+                            // Drain any already-buffered `ReplaceResult` from the closing socket
+                            // before detaching `helper_stream`!
+                            if let Some(mut dead_stream) = helper_stream.take() {
+                                drain_buffered_replace_results(
+                                    &mut dead_stream,
+                                    &mut helper_reader,
+                                    &mut pending_op,
+                                    &mut engine,
+                                    backend,
+                                    proxy_name.as_deref(),
+                                    &mut undo_armed,
+                                    &config_path,
+                                    &undo_state_path,
+                                );
+                            }
+                        }
+                        if sent_ok {
+                            pending_op = next_pending;
+                        } else if let Some(op) = next_pending {
+                            apply_replace_result(
+                                op,
+                                ReplaceOutcome::AbortedBeforeOutput,
+                                false,
+                                &mut engine,
+                                backend,
+                                proxy_name.as_deref(),
+                                &mut undo_armed,
+                                &config_path,
+                                &undo_state_path,
+                            );
                         }
                         // Run clipboard selection conversion ONLY after helper accepted ReleasePass,
                         // and off the main loop so subsequent hotkeys never hit the 250 ms watchdog!
@@ -491,6 +560,10 @@ fn run_helper_backed_loop(
             }
         }
 
+        if disconnect {
+            finalize_helper_disconnect(&mut pending_op, &mut engine, &mut undo_armed);
+        }
+
         // 5b. Immediately push any HoldPolicy change triggered by events above (e.g. `ReplaceResult`
         // arming `hold_backspace_undo`) BEFORE sleeping in `poll()` so immediate Backspace never races!
         let can_hold_enter_after = can_auto && active_window_id.is_some();
@@ -507,8 +580,19 @@ fn run_helper_backed_loop(
                 };
                 if send_helper_cmd(stream, &cmd).is_ok() {
                     last_policy_sent = policy_after;
-                } else {
-                    helper_stream = None;
+                } else if let Some(mut dead_stream) = helper_stream.take() {
+                    drain_buffered_replace_results(
+                        &mut dead_stream,
+                        &mut helper_reader,
+                        &mut pending_op,
+                        &mut engine,
+                        backend,
+                        proxy_name.as_deref(),
+                        &mut undo_armed,
+                        &config_path,
+                        &undo_state_path,
+                    );
+                    finalize_helper_disconnect(&mut pending_op, &mut engine, &mut undo_armed);
                 }
             }
         }
@@ -556,6 +640,213 @@ fn run_helper_backed_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_replace_result(
+    pending_op: &mut Option<PendingHelperOp>,
+    hold_id: u64,
+    applied: bool,
+    outcome: Option<ReplaceOutcome>,
+    queue_aborted: bool,
+    engine: &mut Engine,
+    backend: &mut dyn DesktopBackend,
+    proxy_name: Option<&str>,
+    undo_armed: &mut bool,
+    config_path: &Path,
+    undo_state_path: &Path,
+) {
+    let eff_outcome = ReplaceOutcome::from_wire(applied, outcome);
+    if let Some(op) = pending_op.take() {
+        if op.hold_id() == hold_id {
+            apply_replace_result(
+                op,
+                eff_outcome,
+                queue_aborted,
+                engine,
+                backend,
+                proxy_name,
+                undo_armed,
+                config_path,
+                undo_state_path,
+            );
+        } else {
+            *pending_op = Some(op);
+        }
+    }
+}
+
+/// Drain any remaining `HelperEvent::ReplaceResult` frames already buffered in `stream`
+/// (e.g. after a write failed because helper sent `ReplaceResult::Completed` and closed the
+/// socket) BEFORE calling `finalize_helper_disconnect`.
+#[allow(clippy::too_many_arguments)]
+fn drain_buffered_replace_results(
+    stream: &mut UnixStream,
+    reader: &mut FrameReader,
+    pending_op: &mut Option<PendingHelperOp>,
+    engine: &mut Engine,
+    backend: &mut dyn DesktopBackend,
+    proxy_name: Option<&str>,
+    undo_armed: &mut bool,
+    config_path: &Path,
+    undo_state_path: &Path,
+) {
+    let _ = stream.set_nonblocking(true);
+    let mut buffered = Vec::new();
+    let _ = reader.read_available::<_, HelperEvent>(stream, &mut buffered);
+    for ev in buffered {
+        if let HelperEvent::ReplaceResult {
+            hold_id,
+            applied,
+            outcome,
+            queue_aborted,
+        } = ev
+        {
+            dispatch_replace_result(
+                pending_op,
+                hold_id,
+                applied,
+                outcome,
+                queue_aborted,
+                engine,
+                backend,
+                proxy_name,
+                undo_armed,
+                config_path,
+                undo_state_path,
+            );
+        }
+    }
+}
+
+/// Finalize helper disconnect strictly AFTER all already-read `HelperEvent`s from the same read
+/// batch have been dispatched: only rolls back a `pending_op` that truly never received a
+/// `ReplaceResult`.
+fn finalize_helper_disconnect(
+    pending_op: &mut Option<PendingHelperOp>,
+    engine: &mut Engine,
+    undo_armed: &mut bool,
+) {
+    if let Some(op) = pending_op.take() {
+        match op {
+            PendingHelperOp::Replace { layout_before, .. } => {
+                engine.rollback_unconfirmed_replacement(layout_before);
+            }
+            PendingHelperOp::Undo { layout_before, .. } => {
+                engine.rollback_unconfirmed_undo(layout_before, false);
+            }
+        }
+    }
+    engine.clear_all_buffers();
+    *undo_armed = false;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_replace_result(
+    op: PendingHelperOp,
+    outcome: ReplaceOutcome,
+    queue_aborted: bool,
+    engine: &mut Engine,
+    backend: &mut dyn DesktopBackend,
+    proxy_name: Option<&str>,
+    undo_armed: &mut bool,
+    config_path: &Path,
+    undo_state_path: &Path,
+) {
+    let focus_matches = |backend: &mut dyn DesktopBackend, expected: &Option<String>| -> bool {
+        let Some(exp) = expected.as_ref() else {
+            return true;
+        };
+        backend.active_window().and_then(|w| w.window_id).as_ref() == Some(exp)
+    };
+
+    match op {
+        PendingHelperOp::Replace {
+            layout_before,
+            switched_layout,
+            expected_window_id,
+            should_arm_undo,
+            ..
+        } => match outcome {
+            ReplaceOutcome::Completed => {
+                // Word and trigger were emitted! Even if post-trigger queued-tail replay saw a
+                // pointer click / abort (`queue_aborted == true`), NEVER roll back layout or
+                // replacement count; simply avoid arming Undo when the tail aborted.
+                *undo_armed = should_arm_undo && !queue_aborted;
+            }
+            ReplaceOutcome::AbortedBeforeOutput => {
+                if switched_layout && focus_matches(backend, &expected_window_id) {
+                    let _ = backend.set_layout(layout_before, proxy_name);
+                }
+                engine.rollback_unconfirmed_replacement(layout_before);
+                if let Some(real_layout) = backend.current_layout() {
+                    engine.set_layout(real_layout, false);
+                }
+                *undo_armed = false;
+            }
+            ReplaceOutcome::PartialOutput => {
+                // At least one Backspace/stroke was emitted: never arm Undo, keep OS layout
+                // synchronized rather than blindly rolling back to `layout_before`.
+                let actual_layout = backend.current_layout().unwrap_or_else(|| engine.layout());
+                engine.abort_partial_replacement(actual_layout);
+                *undo_armed = false;
+            }
+        },
+        PendingHelperOp::Undo {
+            layout_before,
+            switched_layout,
+            expected_window_id,
+            learn_word,
+            ..
+        } => {
+            *undo_armed = false;
+            match outcome {
+                ReplaceOutcome::Completed => match engine
+                    .confirm_undo_learning(learn_word.as_deref())
+                {
+                    UndoLearnOutcome::None => {}
+                    UndoLearnOutcome::SessionIgnored(_) => {
+                        let _ = save_undo_once_words(undo_state_path, &engine.undo_once_words());
+                    }
+                    UndoLearnOutcome::PromotedToPersistent(ref w) => {
+                        match engine.config().save(config_path) {
+                            Ok(()) => {
+                                let _ = save_undo_once_words(
+                                    undo_state_path,
+                                    &engine.undo_once_words(),
+                                );
+                                tracing::info!(
+                                    word_len = w.len(),
+                                    "persisted ignore word after repeated confirmed Undo"
+                                );
+                            }
+                            Err(e) => {
+                                engine.keep_word_in_undo_once(w);
+                                tracing::warn!(
+                                    path = %config_path.display(),
+                                    err = %e,
+                                    "failed to save config.toml after repeated Undo; keeping word in undo_state.toml"
+                                );
+                            }
+                        }
+                    }
+                },
+                ReplaceOutcome::AbortedBeforeOutput => {
+                    if switched_layout && focus_matches(backend, &expected_window_id) {
+                        let _ = backend.set_layout(layout_before, proxy_name);
+                    }
+                    engine.rollback_unconfirmed_undo(layout_before, false);
+                    if let Some(real_layout) = backend.current_layout() {
+                        engine.set_layout(real_layout, false);
+                    }
+                }
+                ReplaceOutcome::PartialOutput => {
+                    let actual_layout = backend.current_layout().unwrap_or_else(|| engine.layout());
+                    engine.rollback_unconfirmed_undo(actual_layout, false);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_held_action(
     hold_id: u64,
     trigger_key: PhysicalKey,
@@ -566,7 +857,7 @@ fn execute_held_action(
     proxy_name: Option<&str>,
     expected_window_id: &Option<String>,
     undo_armed: &mut bool,
-) -> (AgentCommand, Option<PendingReplace>, bool) {
+) -> (AgentCommand, Option<PendingHelperOp>, bool) {
     // Helper closure: verify window focus has NOT changed since trigger!
     let focus_still_matches = |backend: &mut dyn DesktopBackend| -> bool {
         let Some(expected) = expected_window_id.as_ref() else {
@@ -658,11 +949,13 @@ fn execute_held_action(
                 })
                 .collect();
 
-            // Do NOT arm Undo until helper confirms `ReplaceResult { hold_id, applied: true }`!
+            // Do NOT arm Undo until helper confirms `ReplaceResult { hold_id, outcome: Completed }`!
             let should_arm_undo = plan.trigger == Some(PhysicalKey::Space) && !plan.is_manual;
-            let pending = PendingReplace {
+            let pending = PendingHelperOp::Replace {
                 hold_id,
                 layout_before,
+                switched_layout: plan.switch_layout,
+                expected_window_id: expected_window_id.clone(),
                 should_arm_undo,
             };
             (
@@ -703,13 +996,15 @@ fn execute_held_action(
                     })
                 })
                 .collect();
-            if let Some(ref w) = plan.persist_ignore_word {
-                let _ = engine.config().save(&RaskladConfig::default_path());
-                tracing::info!(
-                    word_len = w.len(),
-                    "persisted ignore word after repeated Undo"
-                );
-            }
+            // Do NOT apply `auto_learn_on_undo` or write config/state files until helper confirms
+            // `ReplaceResult { hold_id, outcome: Completed }`!
+            let pending = PendingHelperOp::Undo {
+                hold_id,
+                layout_before,
+                switched_layout: plan.target_layout != layout_before,
+                expected_window_id: expected_window_id.clone(),
+                learn_word: plan.undo_word,
+            };
             (
                 AgentCommand::ExecuteReplace {
                     hold_id,
@@ -718,7 +1013,7 @@ fn execute_held_action(
                     trigger_code: plan.trigger.and_then(|k| k.to_evdev()),
                     toggle_capslock: plan.toggle_capslock,
                 },
-                None,
+                Some(pending),
                 false,
             )
         }
@@ -946,4 +1241,739 @@ pub fn send_control_request(req: &ControlRequest) -> Result<ControlResponse, Str
     read_frame::<_, ControlResponse>(&mut stream)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "empty response from rasklad agent".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::{BackendCaps, BackendEvent};
+    use rasklad_core::encode_text_as_strokes;
+
+    struct MockBackend {
+        layout: Layout,
+        window_id: Option<String>,
+        app_id: Option<String>,
+    }
+
+    impl MockBackend {
+        fn new(layout: Layout) -> Self {
+            Self {
+                layout,
+                window_id: Some("win-1".into()),
+                app_id: Some("firefox".into()),
+            }
+        }
+    }
+
+    impl DesktopBackend for MockBackend {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn capabilities(&self) -> BackendCaps {
+            BackendCaps {
+                can_read_layout: true,
+                can_set_layout: true,
+                can_watch_focus: true,
+                verified_live: true,
+                degraded_reason: None,
+            }
+        }
+
+        fn current_layout(&mut self) -> Option<Layout> {
+            Some(self.layout)
+        }
+
+        fn set_layout(
+            &mut self,
+            target: Layout,
+            _proxy_device: Option<&str>,
+        ) -> Result<bool, String> {
+            self.layout = target;
+            Ok(true)
+        }
+
+        fn active_window(&mut self) -> Option<WindowInfo> {
+            Some(WindowInfo {
+                app_id: self.app_id.clone(),
+                window_id: self.window_id.clone(),
+                is_password_hint: None,
+            })
+        }
+
+        fn poll_events(&mut self) -> Vec<BackendEvent> {
+            Vec::new()
+        }
+    }
+
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rasklad-agent-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn type_ghbdtn_and_space(engine: &mut Engine) -> (Layout, EngineAction) {
+        let now = Instant::now();
+        let mods = ModifierState::default();
+        for s in encode_text_as_strokes("ghbdtn", Layout::En) {
+            assert_eq!(engine.on_key_down(s.key, mods, now), EngineAction::Pass);
+        }
+        let layout_before = engine.layout();
+        let act = engine.on_key_down(PhysicalKey::Space, mods, now);
+        (layout_before, act)
+    }
+
+    #[test]
+    fn completed_replace_with_queue_aborted_keeps_layout_and_counter() {
+        let dir = unique_test_dir("qabort");
+        let cfg_path = dir.join("config.toml");
+        let undo_path = RaskladConfig::undo_state_path_for(&cfg_path);
+
+        let mut backend = MockBackend::new(Layout::En);
+        let mut engine = Engine::new(RaskladConfig::default(), Layout::En, true);
+        engine.set_defer_undo_learning(true);
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+        let mut undo_armed = false;
+
+        let (layout_before, action) = type_ghbdtn_and_space(&mut engine);
+        let (cmd, pending, _) = execute_held_action(
+            1,
+            PhysicalKey::Space,
+            layout_before,
+            action,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        assert!(matches!(
+            cmd,
+            AgentCommand::ExecuteReplace { hold_id: 1, .. }
+        ));
+        let op = pending.expect("expected PendingHelperOp::Replace");
+
+        // Helper reports Completed replacement + queue_aborted=true (click happened in queued tail).
+        apply_replace_result(
+            op,
+            ReplaceOutcome::Completed,
+            true,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+
+        assert_eq!(engine.layout(), Layout::Ru);
+        assert_eq!(engine.total_corrections(), 1);
+        assert!(
+            !undo_armed,
+            "Undo should not arm when queued tail aborted due to pointer click"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aborted_before_output_vs_partial_output_are_handled_distinctly() {
+        let dir = unique_test_dir("partial");
+        let cfg_path = dir.join("config.toml");
+        let undo_path = RaskladConfig::undo_state_path_for(&cfg_path);
+
+        // Case A: AbortedBeforeOutput rolls back layout & counter.
+        let mut backend = MockBackend::new(Layout::En);
+        let mut engine = Engine::new(RaskladConfig::default(), Layout::En, true);
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+        let mut undo_armed = false;
+
+        let (layout_before, action) = type_ghbdtn_and_space(&mut engine);
+        let (_, pending, _) = execute_held_action(
+            10,
+            PhysicalKey::Space,
+            layout_before,
+            action,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending.unwrap(),
+            ReplaceOutcome::AbortedBeforeOutput,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        assert_eq!(engine.layout(), Layout::En);
+        assert_eq!(backend.layout, Layout::En);
+        assert_eq!(engine.total_corrections(), 0);
+        assert!(!undo_armed);
+
+        // Case B: PartialOutput keeps real OS layout (Ru) instead of blindly reverting to En.
+        let (layout_before, action) = type_ghbdtn_and_space(&mut engine);
+        let (_, pending, _) = execute_held_action(
+            11,
+            PhysicalKey::Space,
+            layout_before,
+            action,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending.unwrap(),
+            ReplaceOutcome::PartialOutput,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        assert_eq!(backend.layout, Layout::Ru);
+        assert_eq!(engine.layout(), Layout::Ru);
+        assert_eq!(engine.total_corrections(), 0);
+        assert!(!undo_armed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_undo_learning_ignores_rejected_undo_and_persists_across_restarts_on_confirm() {
+        let dir = unique_test_dir("undo-confirm");
+        let cfg_path = dir.join("config.toml");
+        let undo_path = RaskladConfig::undo_state_path_for(&cfg_path);
+
+        let cfg = RaskladConfig {
+            auto_learn_on_undo: true,
+            ..Default::default()
+        };
+        let mut backend = MockBackend::new(Layout::En);
+        let mut engine = Engine::new(cfg.clone(), Layout::En, true);
+        engine.set_defer_undo_learning(true);
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+        let mut undo_armed = false;
+
+        // 1. Complete replacement `ghbdtn` -> `привет`.
+        let (lb, act) = type_ghbdtn_and_space(&mut engine);
+        let (_, pending, _) = execute_held_action(
+            1,
+            PhysicalKey::Space,
+            lb,
+            act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        assert!(undo_armed);
+
+        // 2. Trigger Undo, but helper REJECTS it (`AbortedBeforeOutput`)!
+        let lb_undo = engine.layout();
+        let undo_act = engine.on_key_down(
+            PhysicalKey::Backspace,
+            ModifierState::default(),
+            Instant::now(),
+        );
+        assert!(matches!(undo_act, EngineAction::Undo(_)));
+        // Before helper responds, word MUST NOT yet be learned!
+        assert!(!engine.is_session_ignored("ghbdtn"));
+        assert!(engine.undo_once_words().is_empty());
+
+        let (_, pending_undo, _) = execute_held_action(
+            2,
+            PhysicalKey::Backspace,
+            lb_undo,
+            undo_act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending_undo.unwrap(),
+            ReplaceOutcome::AbortedBeforeOutput,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        assert!(!engine.is_session_ignored("ghbdtn"));
+        assert!(engine.undo_once_words().is_empty());
+        assert!(!undo_path.exists());
+        assert_eq!(engine.layout(), Layout::Ru);
+
+        // 3. Reset to EN, do replacement again, and this time helper CONFIRMS Undo (`Completed`)!
+        backend.layout = Layout::En;
+        engine.set_layout(Layout::En, false);
+        let (lb, act) = type_ghbdtn_and_space(&mut engine);
+        let (_, pending, _) = execute_held_action(
+            3,
+            PhysicalKey::Space,
+            lb,
+            act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+
+        let lb_undo2 = engine.layout();
+        let undo_act2 = engine.on_key_down(
+            PhysicalKey::Backspace,
+            ModifierState::default(),
+            Instant::now(),
+        );
+        let (_, pending_undo2, _) = execute_held_action(
+            4,
+            PhysicalKey::Backspace,
+            lb_undo2,
+            undo_act2,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending_undo2.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        assert!(engine.is_session_ignored("ghbdtn"));
+        assert_eq!(load_undo_once_words(&undo_path), vec!["ghbdtn".to_string()]);
+
+        // 4. Simulate agent RESTART: new Engine seeds prior undo_once_words from disk.
+        let mut backend2 = MockBackend::new(Layout::En);
+        let mut engine2 = Engine::new(cfg, Layout::En, true);
+        engine2.set_defer_undo_learning(true);
+        engine2.seed_prior_undo_words(load_undo_once_words(&undo_path));
+        engine2.set_focus(Some("firefox"), FieldState::EditableNormal);
+        let mut undo_armed2 = false;
+
+        let (lb, act) = type_ghbdtn_and_space(&mut engine2);
+        let (_, pending, _) = execute_held_action(
+            1,
+            PhysicalKey::Space,
+            lb,
+            act,
+            &mut backend2,
+            &mut engine2,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed2,
+        );
+        apply_replace_result(
+            pending.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine2,
+            &mut backend2,
+            None,
+            &mut undo_armed2,
+            &cfg_path,
+            &undo_path,
+        );
+
+        let lb_undo3 = engine2.layout();
+        let undo_act3 = engine2.on_key_down(
+            PhysicalKey::Backspace,
+            ModifierState::default(),
+            Instant::now(),
+        );
+        let (_, pending_undo3, _) = execute_held_action(
+            2,
+            PhysicalKey::Backspace,
+            lb_undo3,
+            undo_act3,
+            &mut backend2,
+            &mut engine2,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed2,
+        );
+        apply_replace_result(
+            pending_undo3.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine2,
+            &mut backend2,
+            None,
+            &mut undo_armed2,
+            &cfg_path,
+            &undo_path,
+        );
+
+        // Second confirmed Undo across restart promoted `ghbdtn` to persistent ignore_words!
+        let saved_cfg = RaskladConfig::load_or_default(&cfg_path).unwrap();
+        assert!(saved_cfg.ignore_words.iter().any(|w| w == "ghbdtn"));
+        assert!(load_undo_once_words(&undo_path).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_result_completed_plus_eof_in_same_read_is_processed_before_disconnect() {
+        use std::io::Cursor;
+
+        let dir = unique_test_dir("eof-same-read");
+        let cfg_path = dir.join("config.toml");
+        let undo_path = RaskladConfig::undo_state_path_for(&cfg_path);
+
+        let cfg = RaskladConfig {
+            auto_learn_on_undo: true,
+            ..Default::default()
+        };
+        let mut backend = MockBackend::new(Layout::En);
+        let mut engine = Engine::new(cfg, Layout::En, true);
+        engine.set_defer_undo_learning(true);
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+        let mut undo_armed = false;
+
+        // 1. Send Replace, then receive ReplaceResult::Completed + EOF in the SAME FrameReader read!
+        let (lb, act) = type_ghbdtn_and_space(&mut engine);
+        let (_, mut pending_op, _) = execute_held_action(
+            7,
+            PhysicalKey::Space,
+            lb,
+            act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &HelperEvent::ReplaceResult {
+                hold_id: 7,
+                applied: true,
+                outcome: Some(ReplaceOutcome::Completed),
+                queue_aborted: false,
+            },
+        )
+        .unwrap();
+        let mut reader = FrameReader::new();
+        let mut evs = Vec::new();
+        let st = reader
+            .read_available::<_, HelperEvent>(&mut Cursor::new(wire), &mut evs)
+            .unwrap();
+        assert!(matches!(st, ReadFramesStatus::Closed));
+        for ev in evs {
+            if let HelperEvent::ReplaceResult {
+                hold_id,
+                applied,
+                outcome,
+                queue_aborted,
+            } = ev
+            {
+                dispatch_replace_result(
+                    &mut pending_op,
+                    hold_id,
+                    applied,
+                    outcome,
+                    queue_aborted,
+                    &mut engine,
+                    &mut backend,
+                    None,
+                    &mut undo_armed,
+                    &cfg_path,
+                    &undo_path,
+                );
+            }
+        }
+        finalize_helper_disconnect(&mut pending_op, &mut engine, &mut undo_armed);
+
+        // Completed replacement MUST NOT be rolled back by the trailing EOF!
+        assert_eq!(engine.layout(), Layout::Ru);
+        assert_eq!(engine.total_corrections(), 1);
+        assert!(pending_op.is_none());
+
+        // 2. Now test Undo + ReplaceResult::Completed + EOF in the same read: learning MUST persist!
+        backend.layout = Layout::En;
+        engine.set_layout(Layout::En, false);
+        let (lb, act) = type_ghbdtn_and_space(&mut engine);
+        let (_, pending_rep, _) = execute_held_action(
+            8,
+            PhysicalKey::Space,
+            lb,
+            act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending_rep.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+
+        let lb_undo = engine.layout();
+        let undo_act = engine.on_key_down(
+            PhysicalKey::Backspace,
+            ModifierState::default(),
+            Instant::now(),
+        );
+        let (_, mut pending_undo, _) = execute_held_action(
+            9,
+            PhysicalKey::Backspace,
+            lb_undo,
+            undo_act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        let mut wire2 = Vec::new();
+        write_frame(
+            &mut wire2,
+            &HelperEvent::ReplaceResult {
+                hold_id: 9,
+                applied: true,
+                outcome: Some(ReplaceOutcome::Completed),
+                queue_aborted: false,
+            },
+        )
+        .unwrap();
+        let mut reader2 = FrameReader::new();
+        let mut evs2 = Vec::new();
+        let st2 = reader2
+            .read_available::<_, HelperEvent>(&mut Cursor::new(wire2), &mut evs2)
+            .unwrap();
+        assert!(matches!(st2, ReadFramesStatus::Closed));
+        for ev in evs2 {
+            if let HelperEvent::ReplaceResult {
+                hold_id,
+                applied,
+                outcome,
+                queue_aborted,
+            } = ev
+            {
+                dispatch_replace_result(
+                    &mut pending_undo,
+                    hold_id,
+                    applied,
+                    outcome,
+                    queue_aborted,
+                    &mut engine,
+                    &mut backend,
+                    None,
+                    &mut undo_armed,
+                    &cfg_path,
+                    &undo_path,
+                );
+            }
+        }
+        finalize_helper_disconnect(&mut pending_undo, &mut engine, &mut undo_armed);
+
+        assert!(engine.is_session_ignored("ghbdtn"));
+        assert_eq!(load_undo_once_words(&undo_path), vec!["ghbdtn".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_save_failure_on_second_undo_keeps_word_in_undo_state() {
+        let dir = unique_test_dir("cfg-save-fail");
+        // Point config_path at an existing directory so `RaskladConfig::save` fails with EISDIR!
+        let unwritable_cfg_path = dir.join("config_is_a_dir");
+        std::fs::create_dir_all(&unwritable_cfg_path).unwrap();
+        let undo_path = dir.join("undo_state.toml");
+        save_undo_once_words(&undo_path, &["ghbdtn".to_string()]).unwrap();
+
+        let cfg = RaskladConfig {
+            auto_learn_on_undo: true,
+            ..Default::default()
+        };
+        let mut backend = MockBackend::new(Layout::En);
+        let mut engine = Engine::new(cfg, Layout::En, true);
+        engine.set_defer_undo_learning(true);
+        engine.seed_prior_undo_words(load_undo_once_words(&undo_path));
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+        let mut undo_armed = false;
+
+        let (lb, act) = type_ghbdtn_and_space(&mut engine);
+        let (_, pending_rep, _) = execute_held_action(
+            1,
+            PhysicalKey::Space,
+            lb,
+            act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending_rep.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &unwritable_cfg_path,
+            &undo_path,
+        );
+
+        let lb_undo = engine.layout();
+        let undo_act = engine.on_key_down(
+            PhysicalKey::Backspace,
+            ModifierState::default(),
+            Instant::now(),
+        );
+        let (_, pending_undo, _) = execute_held_action(
+            2,
+            PhysicalKey::Backspace,
+            lb_undo,
+            undo_act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending_undo.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &unwritable_cfg_path,
+            &undo_path,
+        );
+
+        // Because config.toml failed to save, `ghbdtn` MUST NOT be removed from undo_state.toml
+        // or from engine.undo_once_words()!
+        assert_eq!(load_undo_once_words(&undo_path), vec!["ghbdtn".to_string()]);
+        assert_eq!(engine.undo_once_words(), vec!["ghbdtn".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_error_drains_buffered_replace_result_before_disconnect() {
+        let dir = unique_test_dir("write-err-drain");
+        let cfg_path = dir.join("config.toml");
+        let undo_path = RaskladConfig::undo_state_path_for(&cfg_path);
+
+        let cfg = RaskladConfig {
+            auto_learn_on_undo: true,
+            ..Default::default()
+        };
+        let mut backend = MockBackend::new(Layout::En);
+        let mut engine = Engine::new(cfg, Layout::En, true);
+        engine.set_defer_undo_learning(true);
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+        let mut undo_armed = false;
+
+        let (lb, act) = type_ghbdtn_and_space(&mut engine);
+        let (_, mut pending_op, _) = execute_held_action(
+            15,
+            PhysicalKey::Space,
+            lb,
+            act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+
+        // Simulate helper writing ReplaceResult::Completed and immediately closing its socket!
+        let (mut helper_end, mut agent_end) = UnixStream::pair().unwrap();
+        write_frame(
+            &mut helper_end,
+            &HelperEvent::ReplaceResult {
+                hold_id: 15,
+                applied: true,
+                outcome: Some(ReplaceOutcome::Completed),
+                queue_aborted: false,
+            },
+        )
+        .unwrap();
+        drop(helper_end);
+
+        // Agent attempts to write `SetHoldPolicy` -> fails with EPIPE / broken pipe!
+        assert!(send_helper_cmd(&mut agent_end, &AgentCommand::Ping).is_err());
+
+        // Draining buffered frames before disconnect MUST still apply ReplaceResult::Completed!
+        let mut reader = FrameReader::new();
+        drain_buffered_replace_results(
+            &mut agent_end,
+            &mut reader,
+            &mut pending_op,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        finalize_helper_disconnect(&mut pending_op, &mut engine, &mut undo_armed);
+
+        assert_eq!(engine.layout(), Layout::Ru);
+        assert_eq!(engine.total_corrections(), 1);
+        assert!(pending_op.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

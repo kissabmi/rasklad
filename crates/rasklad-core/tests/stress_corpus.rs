@@ -676,12 +676,21 @@ fn adversarial_zero_false_positives_translit_code_dots_and_keyrolls() {
         "en_words.fst",
         "v0.3.0",
         "x86_64",
-        // Elongated English words typed properly in EN
+        // Elongated English words typed properly in EN (bare and with trailing sentence punctuation!)
         "helllllo",
         "pleeease",
         "coooool",
         "bruhhhh",
         "yeahhhh",
+        "heyyy...",
+        "heyyy.",
+        "helllllo...",
+        "yessss.",
+        "bruhhh,",
+        "nahh.",
+        "sooo...",
+        "nooo...",
+        "'heyyy...'",
     ];
 
     for tok in must_keep_en {

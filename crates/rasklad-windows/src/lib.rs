@@ -1,3 +1,6 @@
+pub mod clipboard_guard;
+pub mod hold_queue;
+
 #[cfg(target_os = "windows")]
 pub mod agent;
 #[cfg(target_os = "windows")]

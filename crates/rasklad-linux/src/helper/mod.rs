@@ -1,17 +1,23 @@
 pub mod auth;
 pub mod logind;
 pub mod netlink;
+pub mod router;
 pub mod sd_notify;
 pub mod uinput_raw;
 
 use crate::helper::auth::peer_credentials;
-use crate::helper::logind::{seat_for_device, ActiveGraphicalSession, LogindMonitor};
+use crate::helper::logind::{
+    probe_device_seat, seat_for_virtual_device, seats_compatible_for_grab,
+    seats_compatible_for_grab_state, select_mismatched_grabbed_ids, ActiveGraphicalSession,
+    DeviceSeat, LogindMonitor,
+};
 use crate::helper::netlink::UeventWatcher;
+use crate::helper::router::{InputRouter, RouterIo};
 use crate::helper::uinput_raw::RawVirtualKeyboard;
 use evdev::{Device, EventType, InputEvent, Key, LedType};
 use rasklad_ipc::{
     write_frame, AgentCommand, FrameReader, HelperEvent, HelperStatus, ReadFramesStatus,
-    ReplayStroke, DEFAULT_HELPER_SOCKET,
+    DEFAULT_HELPER_SOCKET,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -27,11 +33,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const LOGIND_STALE_TIMEOUT: Duration = Duration::from_millis(1500);
-
 const PROXY_DEVICE_NAME: &str = "rasklad-virtual-keyboard";
-const HOLD_TIMEOUT: Duration = Duration::from_millis(250);
-const MAX_QUEUED_EVENTS: usize = 64;
-const MAX_REPLACE_LEN: usize = 64;
 
 // Linux `<linux/input-event-codes.h>` constants:
 const EV_SYN: u16 = 0;
@@ -39,34 +41,10 @@ const EV_KEY: u16 = 1;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
 
-const KEY_ESC: u16 = 1;
-const KEY_BACKSPACE: u16 = 14;
-const KEY_ENTER: u16 = 28;
-const KEY_LEFTCTRL: u16 = 29;
-const KEY_LEFTSHIFT: u16 = 42;
-const KEY_RIGHTSHIFT: u16 = 54;
-const KEY_LEFTALT: u16 = 56;
-const KEY_SPACE: u16 = 57;
-const KEY_CAPSLOCK: u16 = 58;
-const KEY_RIGHTCTRL: u16 = 97;
-const KEY_RIGHTALT: u16 = 100;
-const KEY_LEFTMETA: u16 = 125;
-const KEY_RIGHTMETA: u16 = 126;
-
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_stop_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-#[derive(Debug, Clone, Default)]
-struct HoldPolicy {
-    active: bool,
-    hold_space: bool,
-    hold_enter: bool,
-    hold_backspace_undo: bool,
-    manual_key_code: Option<u16>,
-    hold_ctrl_shift_space: bool,
 }
 
 struct WakePipe {
@@ -107,31 +85,12 @@ impl Drop for WakePipe {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct QueuedKeyEvent {
-    kb_id: u64,
-    code: u16,
-    value: i32,
-}
-
-struct ActiveHold {
-    hold_id: u64,
-    trigger_code: u16,
-    started_at: Instant,
-    /// Snapshot of modifier keycodes physically held at the EXACT instant the trigger was pressed.
-    mods_at_start: Vec<u16>,
-    queued: Vec<QueuedKeyEvent>,
-}
-
 struct GrabbedKeyboard {
     id: u64,
     path: PathBuf,
     name: String,
     device: Device,
     dropping: bool,
-    /// Per-device set of currently pressed physical keycodes (prevents multi-keyboard Shift clobbering
-    /// and cleanly releases keys on hot-unplug!).
-    pressed: HashSet<u16>,
 }
 
 struct PassivePointer {
@@ -143,6 +102,142 @@ struct ClientConn {
     stream: UnixStream,
     reader: FrameReader,
     uid: u32,
+}
+
+struct LiveRouterIo<'a> {
+    uinput: &'a mut RawVirtualKeyboard,
+    pointers: &'a mut [PassivePointer],
+    client: &'a mut Option<ClientConn>,
+    session_wake_fd: RawFd,
+    capturing: bool,
+    client_broken: bool,
+}
+
+impl LiveRouterIo<'_> {
+    fn drain_pointer_clicked(&mut self, ptr_idx: usize) -> bool {
+        let mut clicked = false;
+        if let Some(ptr) = self.pointers.get_mut(ptr_idx) {
+            if let Ok(events) = ptr.device.fetch_events() {
+                for ev in events {
+                    if ev.event_type() == EventType::KEY
+                        && ev.value() == 1
+                        && matches!(ev.code(), 272..=276 | 330)
+                    {
+                        clicked = true;
+                    }
+                }
+            }
+        }
+        clicked
+    }
+}
+
+impl RouterIo for LiveRouterIo<'_> {
+    fn emit_key(&mut self, code: u16, value: i32) {
+        self.uinput.emit_key(code, value);
+    }
+
+    fn emit_syn(&mut self) {
+        self.uinput.emit_syn();
+    }
+
+    fn should_capture(&self) -> bool {
+        self.capturing && !self.client_broken
+    }
+
+    /// Yield for `2 ms` whenever raw emitted `input_event`s reach 40 (well below Linux kernel
+    /// `evdev`'s 64-event `EVDEV_MIN_BUFFER_SIZE` ring buffer) so long replacements never trigger
+    /// `SYN_DROPPED`. Never writes to client socket mid-burst!
+    fn pace_burst(&mut self, check_abort: bool) -> (bool, bool) {
+        let deadline = Instant::now() + Duration::from_millis(2);
+        let mut clicked = false;
+        let mut session_event = false;
+
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let timeout_ms = rem.as_micros().div_ceil(1000).clamp(1, 2) as libc::c_int;
+            let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(self.pointers.len() + 1);
+            let ptr_offset = if check_abort {
+                pfds.push(poll_in(self.session_wake_fd));
+                1
+            } else {
+                0
+            };
+            for p in self.pointers.iter() {
+                pfds.push(poll_in(p.device.as_raw_fd()));
+            }
+            if pfds.is_empty() {
+                std::thread::sleep(rem);
+                break;
+            }
+            let rc =
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+            if check_abort && (pfds[0].revents & libc::POLLIN) != 0 {
+                session_event = true;
+            }
+            for (i, pfd) in pfds[ptr_offset..].iter().enumerate() {
+                if (pfd.revents & libc::POLLIN) != 0 && self.drain_pointer_clicked(i) {
+                    clicked = true;
+                }
+            }
+            if check_abort && (clicked || session_event || STOP_REQUESTED.load(Ordering::SeqCst)) {
+                break;
+            }
+        }
+        let aborted =
+            check_abort && (clicked || session_event || STOP_REQUESTED.load(Ordering::SeqCst));
+        (aborted, clicked)
+    }
+
+    /// Non-blocking (0 ms) check for unread pointer clicks, pending logind session change/lock,
+    /// or helper shutdown — runs before first Backspace and every delayed `KEY_ENTER`!
+    fn check_abort_nonblocking(&mut self) -> (bool, bool) {
+        let mut clicked = false;
+        for i in 0..self.pointers.len() {
+            if self.drain_pointer_clicked(i) {
+                clicked = true;
+            }
+        }
+        let mut s_pfd = poll_in(self.session_wake_fd);
+        let session_event = unsafe { libc::poll(&mut s_pfd as *mut libc::pollfd, 1, 0) } > 0
+            && (s_pfd.revents & libc::POLLIN) != 0;
+        let aborted = clicked || session_event || STOP_REQUESTED.load(Ordering::SeqCst);
+        (aborted, clicked)
+    }
+
+    fn send_event(&mut self, event: &HelperEvent) {
+        if self.client_broken {
+            return;
+        }
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        let _ = client.stream.set_nonblocking(false);
+        let _ = client
+            .stream
+            .set_write_timeout(Some(Duration::from_millis(50)));
+        let res = write_frame(&mut client.stream, event);
+        let _ = client.stream.set_nonblocking(true);
+        if res.is_err() {
+            self.client_broken = true;
+        }
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
@@ -232,7 +327,6 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
 
     let mut state = HelperState {
         uinput,
-        uinput_burst_events: 0,
         session_wake_fd: session_pipe.read_fd,
         proxy_sysname,
         keyboards: Vec::new(),
@@ -240,12 +334,7 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
         busy_keyboards: Vec::new(),
         deferred_grab_paths: HashSet::new(),
         next_kb_id: 1,
-        virt_pressed: HashSet::new(),
-        capslock_led: false,
-        policy: HoldPolicy::default(),
-        active_hold: None,
-        next_hold_id: 1,
-        panic_bypass: false,
+        router: InputRouter::new(),
         session: None,
         client: None,
         preferred_uid_atomic: Arc::clone(&preferred_uid_atomic),
@@ -278,9 +367,9 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
         }
 
         // 3. Enforce hold watchdog (250 ms) so stalled agent NEVER freezes keyboard!
-        state.check_hold_timeout(now);
+        state.check_hold_timeout();
 
-        // 3. Retry deferred grabs (keyboards that had a key held during prior scan) or hotplug rescans.
+        // 4. Retry deferred grabs (keyboards that had a key held during prior scan) or hotplug rescans.
         if !state.deferred_grab_paths.is_empty()
             && now.duration_since(last_deferred_retry) >= Duration::from_millis(150)
         {
@@ -294,7 +383,7 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
             }
         }
 
-        // 4. Build pollfd table.
+        // 5. Build pollfd table.
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(18);
         let listener_idx = pfds.len();
         pfds.push(poll_in(listener.as_raw_fd()));
@@ -329,7 +418,11 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
         }
         let ptr_end = pfds.len();
 
-        let poll_ms = if state.active_hold.is_some() { 10 } else { 50 };
+        let poll_ms = if state.router.has_active_hold() {
+            10
+        } else {
+            50
+        };
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -418,7 +511,6 @@ pub fn run_helper(socket_path: Option<&Path>) -> io::Result<()> {
 
 struct HelperState {
     uinput: RawVirtualKeyboard,
-    uinput_burst_events: usize,
     session_wake_fd: RawFd,
     proxy_sysname: String,
     keyboards: Vec<GrabbedKeyboard>,
@@ -426,12 +518,7 @@ struct HelperState {
     busy_keyboards: Vec<String>,
     deferred_grab_paths: HashSet<PathBuf>,
     next_kb_id: u64,
-    virt_pressed: HashSet<u16>,
-    capslock_led: bool,
-    policy: HoldPolicy,
-    active_hold: Option<ActiveHold>,
-    next_hold_id: u64,
-    panic_bypass: bool,
+    router: InputRouter,
     session: Option<ActiveGraphicalSession>,
     client: Option<ClientConn>,
     preferred_uid_atomic: Arc<AtomicU32>,
@@ -447,7 +534,7 @@ impl HelperState {
     }
 
     fn should_capture_devices(&self) -> bool {
-        !self.panic_bypass
+        !self.router.panic_bypass
             && self.session_unlocked()
             && self
                 .client
@@ -455,33 +542,25 @@ impl HelperState {
                 .is_some_and(|c| self.session.as_ref().is_some_and(|s| s.uid == c.uid))
     }
 
-    /// Aggregate check across all grabbed keyboards: true iff ANY keyboard currently holds `code`.
-    fn is_phys_pressed(&self, code: u16) -> bool {
-        self.keyboards.iter().any(|kb| kb.pressed.contains(&code))
-    }
-
-    fn current_mods(&self) -> (bool, bool, bool, bool) {
-        let shift = self.is_phys_pressed(KEY_LEFTSHIFT) || self.is_phys_pressed(KEY_RIGHTSHIFT);
-        let ctrl = self.is_phys_pressed(KEY_LEFTCTRL) || self.is_phys_pressed(KEY_RIGHTCTRL);
-        let alt = self.is_phys_pressed(KEY_LEFTALT) || self.is_phys_pressed(KEY_RIGHTALT);
-        let meta = self.is_phys_pressed(KEY_LEFTMETA) || self.is_phys_pressed(KEY_RIGHTMETA);
-        (shift, ctrl, alt, meta)
-    }
-
-    fn snapshot_held_modifier_codes(&self) -> Vec<u16> {
-        [
-            KEY_LEFTSHIFT,
-            KEY_RIGHTSHIFT,
-            KEY_LEFTCTRL,
-            KEY_RIGHTCTRL,
-            KEY_LEFTALT,
-            KEY_RIGHTALT,
-            KEY_LEFTMETA,
-            KEY_RIGHTMETA,
-        ]
-        .into_iter()
-        .filter(|&c| self.is_phys_pressed(c))
-        .collect()
+    fn with_router_io<R>(
+        &mut self,
+        capturing: bool,
+        f: impl FnOnce(&mut InputRouter, &mut LiveRouterIo<'_>) -> R,
+    ) -> R {
+        let mut io = LiveRouterIo {
+            uinput: &mut self.uinput,
+            pointers: &mut self.pointers,
+            client: &mut self.client,
+            session_wake_fd: self.session_wake_fd,
+            capturing,
+            client_broken: false,
+        };
+        let res = f(&mut self.router, &mut io);
+        let broken = io.client_broken;
+        if broken {
+            self.disconnect_client();
+        }
+        res
     }
 
     fn on_session_changed(&mut self, new_session: Option<ActiveGraphicalSession>) {
@@ -492,7 +571,10 @@ impl HelperState {
         let locked = self.session.as_ref().is_none_or(|s| s.locked);
 
         if !self.should_capture_devices() || prev_seat != new_seat {
-            self.abort_hold_passthrough(false);
+            let cap = self.should_capture_devices();
+            self.with_router_io(cap, |router, io| {
+                router.abort_hold_passthrough(io, false, true);
+            });
             self.release_all_devices();
         }
         if self.should_capture_devices() {
@@ -548,7 +630,7 @@ impl HelperState {
             "authenticated rasklad agent"
         );
         self.session = Some(sess);
-        self.panic_bypass = false;
+        self.router.panic_bypass = false;
         self.preferred_uid_atomic.store(cred.uid, Ordering::Release);
         self.client = Some(ClientConn {
             stream,
@@ -563,10 +645,18 @@ impl HelperState {
     }
 
     fn disconnect_client(&mut self) {
-        self.abort_hold_passthrough(true);
+        // Clear client FIRST so flushing queued safe non-Enter keys never writes to a dead socket!
         self.client = None;
         self.preferred_uid_atomic.store(u32::MAX, Ordering::Release);
-        self.policy = HoldPolicy::default();
+        let mut io = LiveRouterIo {
+            uinput: &mut self.uinput,
+            pointers: &mut self.pointers,
+            client: &mut self.client,
+            session_wake_fd: self.session_wake_fd,
+            capturing: true,
+            client_broken: false,
+        };
+        self.router.on_client_disconnect(&mut io);
         self.release_all_devices();
         tracing::info!("agent disconnected; released all grabbed input devices");
     }
@@ -604,111 +694,36 @@ impl HelperState {
                 }
             }
         };
-        for cmd in cmds {
-            self.handle_agent_command(cmd);
-        }
+        // If peer hit EOF or framing error in this same read, NEVER execute commands (such as
+        // `ReleasePass`) that could release a held `KEY_ENTER` from a dead/crashed agent!
         if closed {
-            self.disconnect_client();
+            if self.client.is_some() {
+                self.client = None;
+                self.preferred_uid_atomic.store(u32::MAX, Ordering::Release);
+                let mut io = LiveRouterIo {
+                    uinput: &mut self.uinput,
+                    pointers: &mut self.pointers,
+                    client: &mut self.client,
+                    session_wake_fd: self.session_wake_fd,
+                    capturing: true,
+                    client_broken: false,
+                };
+                self.router.handle_client_batch(cmds, true, &mut io);
+                self.release_all_devices();
+                tracing::info!("agent disconnected; released all grabbed input devices");
+            }
+            return;
+        }
+        for cmd in cmds {
+            if self.client.is_none() {
+                break;
+            }
+            self.handle_agent_command(cmd);
         }
     }
 
     fn handle_agent_command(&mut self, cmd: AgentCommand) {
         match cmd {
-            AgentCommand::SetHoldPolicy {
-                active,
-                hold_space,
-                hold_enter,
-                hold_backspace_undo,
-                manual_key_code,
-                hold_ctrl_shift_space,
-            } => {
-                self.policy = HoldPolicy {
-                    active,
-                    hold_space,
-                    hold_enter,
-                    hold_backspace_undo,
-                    manual_key_code,
-                    hold_ctrl_shift_space,
-                };
-            }
-            AgentCommand::ReleasePass {
-                hold_id,
-                emit_trigger,
-            } => {
-                if self
-                    .active_hold
-                    .as_ref()
-                    .is_some_and(|h| h.hold_id == hold_id)
-                {
-                    let hold = self.active_hold.take().unwrap();
-                    self.uinput_burst_events = 0;
-                    let (_, saw_clk) = if emit_trigger {
-                        self.emit_key(hold.trigger_code, 1);
-                        self.emit_syn();
-                        self.replay_queued_events(&hold.queued, None, false)
-                    } else {
-                        self.replay_queued_events(&hold.queued, Some(hold.trigger_code), false)
-                    };
-                    if saw_clk && self.should_capture_devices() {
-                        self.send_event(&HelperEvent::PointerClick);
-                    }
-                }
-            }
-            AgentCommand::AbortDropTrigger { hold_id } => {
-                if self
-                    .active_hold
-                    .as_ref()
-                    .is_some_and(|h| h.hold_id == hold_id)
-                {
-                    let hold = self.active_hold.take().unwrap();
-                    self.uinput_burst_events = 0;
-                    // NEVER emit dropped Enter into a new window; drop any queued Enter presses too!
-                    let (_, saw_clk) =
-                        self.replay_queued_events(&hold.queued, Some(hold.trigger_code), true);
-                    if saw_clk && self.should_capture_devices() {
-                        self.send_event(&HelperEvent::PointerClick);
-                    }
-                }
-            }
-            AgentCommand::ExecuteReplace {
-                hold_id,
-                backspaces,
-                replay,
-                trigger_code,
-                toggle_capslock,
-            } => {
-                if !self.should_capture_devices() {
-                    self.abort_hold_passthrough(false);
-                    self.send_event(&HelperEvent::ReplaceResult {
-                        hold_id,
-                        applied: false,
-                    });
-                    return;
-                }
-                let valid = self.active_hold.as_ref().is_some_and(|h| {
-                    h.hold_id == hold_id && h.started_at.elapsed() <= HOLD_TIMEOUT
-                });
-                if !valid
-                    || backspaces > MAX_REPLACE_LEN
-                    || replay.len() > MAX_REPLACE_LEN
-                    || replay.iter().any(|s| s.evdev_code == KEY_ENTER)
-                {
-                    self.send_event(&HelperEvent::ReplaceResult {
-                        hold_id,
-                        applied: false,
-                    });
-                    return;
-                }
-                let hold = self.active_hold.take().unwrap();
-                let (applied, saw_pointer_click) =
-                    self.execute_replace(backspaces, &replay, trigger_code, toggle_capslock, hold);
-                if saw_pointer_click && self.should_capture_devices() {
-                    self.send_event(&HelperEvent::PointerClick);
-                }
-                if self.should_capture_devices() {
-                    self.send_event(&HelperEvent::ReplaceResult { hold_id, applied });
-                }
-            }
             AgentCommand::RequestStatus => {
                 let status = self.build_status();
                 self.send_event(&HelperEvent::Status(status));
@@ -716,371 +731,20 @@ impl HelperState {
             AgentCommand::Ping => {
                 self.send_event(&HelperEvent::Pong);
             }
-        }
-    }
-
-    /// Yield for `2 ms` whenever raw emitted `input_event`s reach 40 (well below Linux kernel
-    /// `evdev`'s 64-event `EVDEV_MIN_BUFFER_SIZE` ring buffer) so long replacements (`aBcDeF`, 8+ char
-    /// words, or queued bursts) never trigger `SYN_DROPPED`.
-    ///
-    /// Returns `(aborted, saw_pointer_click)`. Never calls `send_event` mid-injection so a broken
-    /// agent socket can never disconnect/ungrab devices mid-burst and leave stuck modifiers.
-    fn pace_uinput_if_needed(&mut self, check_abort: bool) -> (bool, bool) {
-        const UINPUT_PACE_THRESHOLD_EVENTS: usize = 40;
-        if self.uinput_burst_events < UINPUT_PACE_THRESHOLD_EVENTS {
-            return (false, false);
-        }
-        self.uinput_burst_events = 0;
-
-        let deadline = Instant::now() + Duration::from_millis(2);
-        let mut clicked = false;
-        let mut session_event = false;
-
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            // Ceiling milliseconds so a 1.999 ms remainder waits the full 2 ms window.
-            let timeout_ms = rem.as_micros().div_ceil(1000).clamp(1, 2) as libc::c_int;
-            let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(self.pointers.len() + 1);
-            // Poll `session_wake_fd` ONLY when `check_abort` is true; after an abort, leave the
-            // wake byte unread for the main loop without cutting subsequent 2 ms drains short!
-            let ptr_offset = if check_abort {
-                pfds.push(poll_in(self.session_wake_fd));
-                1
-            } else {
-                0
-            };
-            for p in &self.pointers {
-                pfds.push(poll_in(p.device.as_raw_fd()));
-            }
-            if pfds.is_empty() {
-                std::thread::sleep(rem);
-                break;
-            }
-            let rc =
-                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
-            if rc < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            if rc == 0 {
-                continue;
-            }
-            if check_abort && (pfds[0].revents & libc::POLLIN) != 0 {
-                session_event = true;
-            }
-            for (i, pfd) in pfds[ptr_offset..].iter().enumerate() {
-                if (pfd.revents & libc::POLLIN) != 0 && self.drain_pointer_clicked(i) {
-                    clicked = true;
-                }
-            }
-            if check_abort && (clicked || session_event || STOP_REQUESTED.load(Ordering::SeqCst)) {
-                break;
-            }
-        }
-        let aborted =
-            check_abort && (clicked || session_event || STOP_REQUESTED.load(Ordering::SeqCst));
-        (aborted, clicked)
-    }
-
-    /// Non-blocking (0 ms) check for pointer click, pending logind session change/lock, or helper
-    /// shutdown — runs before emitting any delayed `KEY_ENTER` regardless of burst size.
-    fn check_abort_nonblocking(&mut self) -> (bool, bool) {
-        let mut clicked = false;
-        for i in 0..self.pointers.len() {
-            if self.drain_pointer_clicked(i) {
-                clicked = true;
-            }
-        }
-        let mut s_pfd = poll_in(self.session_wake_fd);
-        let session_event = unsafe { libc::poll(&mut s_pfd as *mut libc::pollfd, 1, 0) } > 0
-            && (s_pfd.revents & libc::POLLIN) != 0;
-        let aborted = clicked || session_event || STOP_REQUESTED.load(Ordering::SeqCst);
-        (aborted, clicked)
-    }
-
-    fn drain_pointer_clicked(&mut self, ptr_idx: usize) -> bool {
-        let mut clicked = false;
-        if let Some(ptr) = self.pointers.get_mut(ptr_idx) {
-            if let Ok(events) = ptr.device.fetch_events() {
-                for ev in events {
-                    if ev.event_type() == EventType::KEY
-                        && ev.value() == 1
-                        && matches!(ev.code(), 272..=276 | 330)
-                    {
-                        clicked = true;
-                    }
-                }
-            }
-        }
-        clicked
-    }
-
-    fn execute_replace(
-        &mut self,
-        backspaces: usize,
-        replay: &[ReplayStroke],
-        trigger_code: Option<u16>,
-        toggle_capslock: bool,
-        hold: ActiveHold,
-    ) -> (bool, bool) {
-        self.uinput_burst_events = 0;
-        let mut aborted = false;
-        let mut saw_pointer_click = false;
-
-        // 1. Temporarily release any virtual modifiers so Backspaces aren't modified.
-        let virt_mods: Vec<u16> = self
-            .virt_pressed
-            .iter()
-            .copied()
-            .filter(|&c| is_modifier_code(c))
-            .collect();
-        for &m in &virt_mods {
-            self.emit_key(m, 0);
-        }
-        if !virt_mods.is_empty() {
-            self.emit_syn();
-        }
-
-        // 2. Emit N Backspaces (pacing automatically by exact emitted raw input_events).
-        for _ in 0..backspaces {
-            let (ab, clk) = self.pace_uinput_if_needed(true);
-            saw_pointer_click |= clk;
-            if ab {
-                aborted = true;
-                break;
-            }
-            self.emit_key(KEY_BACKSPACE, 1);
-            self.emit_syn();
-            self.emit_key(KEY_BACKSPACE, 0);
-            self.emit_syn();
-        }
-
-        // 3. Toggle CapsLock OFF before replaying letters if requested.
-        if !aborted && toggle_capslock {
-            let (ab, clk) = self.pace_uinput_if_needed(true);
-            saw_pointer_click |= clk;
-            if ab {
-                aborted = true;
-            } else {
-                self.emit_key(KEY_CAPSLOCK, 1);
-                self.emit_syn();
-                self.emit_key(KEY_CAPSLOCK, 0);
-                self.emit_syn();
-                self.capslock_led = !self.capslock_led;
-            }
-        }
-
-        // 4. Replay replacement physical strokes with exact Shift transitions.
-        let mut synth_shift = false;
-        if !aborted {
-            for stroke in replay {
-                let (ab, clk) = self.pace_uinput_if_needed(true);
-                saw_pointer_click |= clk;
-                if ab {
-                    aborted = true;
-                    break;
-                }
-                if stroke.shift != synth_shift {
-                    self.emit_key(KEY_LEFTSHIFT, i32::from(stroke.shift));
-                    self.emit_syn();
-                    synth_shift = stroke.shift;
-                }
-                self.emit_key(stroke.evdev_code, 1);
-                self.emit_syn();
-                self.emit_key(stroke.evdev_code, 0);
-                self.emit_syn();
-            }
-        }
-        if synth_shift {
-            self.emit_key(KEY_LEFTSHIFT, 0);
-            self.emit_syn();
-        }
-
-        // 5. Emit trigger (Space / Enter) if requested — ALWAYS run 0 ms abort check (pointer click,
-        // session lock/change, or stop signal) right before delayed Enter, even on short words!
-        if !aborted {
-            if let Some(trig) = trigger_code {
-                let (ab1, clk1) = self.pace_uinput_if_needed(true);
-                saw_pointer_click |= clk1;
-                let (ab2, clk2) = if !ab1 && trig == KEY_ENTER {
-                    self.check_abort_nonblocking()
-                } else {
-                    (false, false)
-                };
-                saw_pointer_click |= clk2;
-                if ab1 || ab2 {
-                    aborted = true;
-                } else {
-                    self.emit_key(trig, 1);
-                    self.emit_syn();
-                    self.emit_key(trig, 0);
-                    self.emit_syn();
-                }
-            }
-        }
-
-        // 6. Restore modifiers from the EXACT snapshot at hold start (BEFORE queued events!)
-        // so queued `<letter> then <Shift up>` replays the letter WITH Shift still held!
-        if !hold.mods_at_start.is_empty() {
-            let (_, clk) = self.pace_uinput_if_needed(false);
-            if clk {
-                saw_pointer_click = true;
-                aborted = true;
-            }
-            for &m in &hold.mods_at_start {
-                self.emit_key(m, 1);
-            }
-            self.emit_syn();
-        }
-
-        // 7. Replay queued events in exact order (paced by raw event count, aborting queued Enter
-        // presses if a click/session-change/stop arrives before or during replay!).
-        let (q_aborted, q_clicked) =
-            self.replay_queued_events(&hold.queued, Some(hold.trigger_code), aborted);
-        aborted |= q_aborted;
-        saw_pointer_click |= q_clicked;
-        (!aborted, saw_pointer_click)
-    }
-
-    fn replay_queued_events(
-        &mut self,
-        queued: &[QueuedKeyEvent],
-        skip_first_up_for: Option<u16>,
-        initial_drop_enter: bool,
-    ) -> (bool, bool) {
-        let mut skipped_up = false;
-        let mut drop_enter = initial_drop_enter;
-        let mut aborted_during_replay = false;
-        let mut saw_pointer_click = false;
-        let mut deferred_events: Vec<HelperEvent> = Vec::with_capacity(queued.len());
-
-        for &ev in queued {
-            if !self.should_capture_devices() {
-                break;
-            }
-            // Update per-device physical tracking in exact chronological order as we replay!
-            if let Some(kb) = self.keyboards.iter_mut().find(|k| k.id == ev.kb_id) {
-                match ev.value {
-                    1 => {
-                        kb.pressed.insert(ev.code);
-                    }
-                    0 => {
-                        kb.pressed.remove(&ev.code);
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(trig) = skip_first_up_for {
-                if !skipped_up
-                    && ev.code == trig
-                    && ev.value == 0
-                    && !self.virt_pressed.contains(&trig)
-                {
-                    skipped_up = true;
-                    continue;
-                }
-            }
-            // Never drop `KEY_ENTER` release (`value == 0`) if Enter was already virtually pressed
-            // before the hold started, or it would remain stuck virtually down!
-            if drop_enter && ev.code == KEY_ENTER && ev.value != 0 {
-                continue;
-            }
-            // Release virtual key only if NO other physical keyboard still holds it AND it is
-            // currently pressed virtually (prevents orphan `Enter up` when `Enter down` was dropped).
-            if ev.value == 1 {
-                let (ab, clk) = self.pace_uinput_if_needed(!drop_enter);
-                saw_pointer_click |= clk;
-                if ab {
-                    drop_enter = true;
-                    aborted_during_replay = true;
-                }
-                if !drop_enter && ev.code == KEY_ENTER {
-                    let (ab2, clk2) = self.check_abort_nonblocking();
-                    saw_pointer_click |= clk2;
-                    if ab2 {
-                        drop_enter = true;
-                        aborted_during_replay = true;
-                    }
-                }
-                if drop_enter && ev.code == KEY_ENTER {
-                    continue;
-                }
-                self.emit_key(ev.code, 1);
-                self.emit_syn();
-            } else if ev.value == 0
-                && !self.is_phys_pressed(ev.code)
-                && self.virt_pressed.contains(&ev.code)
-            {
-                let (ab, clk) = self.pace_uinput_if_needed(!drop_enter);
-                saw_pointer_click |= clk;
-                if ab {
-                    drop_enter = true;
-                    aborted_during_replay = true;
-                }
-                self.emit_key(ev.code, 0);
-                self.emit_syn();
-            }
-            let (shift, ctrl, alt, meta) = self.current_mods();
-            deferred_events.push(HelperEvent::KeyEvent {
-                code: ev.code,
-                value: ev.value,
-                hold_id: None,
-                shift,
-                ctrl,
-                alt,
-                meta,
-                capslock: self.capslock_led,
-            });
-        }
-        // Mirror replayed events to agent AFTER uinput injection completes so a broken agent socket
-        // can never trigger `disconnect_client()` mid-replay and leave virtual keys stuck!
-        for event in deferred_events {
-            if !self.should_capture_devices() {
-                break;
-            }
-            self.send_event(&event);
-        }
-        (aborted_during_replay, saw_pointer_click)
-    }
-
-    fn check_hold_timeout(&mut self, now: Instant) {
-        if let Some(ref hold) = self.active_hold {
-            if now.duration_since(hold.started_at) >= HOLD_TIMEOUT {
-                tracing::warn!(
-                    hold_id = hold.hold_id,
-                    trigger = hold.trigger_code,
-                    "agent hold watchdog (250ms) expired; flushing safely"
-                );
-                // Never emit a timed-out Enter or Ctrl-chord hotkey (e.g. Ctrl+Shift+Space) into an app!
-                let is_ctrl_chord = hold
-                    .mods_at_start
-                    .iter()
-                    .any(|&c| c == KEY_LEFTCTRL || c == KEY_RIGHTCTRL);
-                let emit_trigger = hold.trigger_code != KEY_ENTER && !is_ctrl_chord;
-                self.abort_hold_passthrough(emit_trigger);
+            other => {
+                let cap = self.should_capture_devices();
+                self.with_router_io(cap, |router, io| {
+                    router.handle_agent_command(other, io);
+                });
             }
         }
     }
 
-    fn abort_hold_passthrough(&mut self, emit_trigger: bool) {
-        if let Some(hold) = self.active_hold.take() {
-            self.uinput_burst_events = 0;
-            let (_, saw_clk) = if emit_trigger {
-                self.emit_key(hold.trigger_code, 1);
-                self.emit_syn();
-                self.replay_queued_events(&hold.queued, None, false)
-            } else {
-                self.replay_queued_events(&hold.queued, Some(hold.trigger_code), true)
-            };
-            if saw_clk && self.should_capture_devices() {
-                self.send_event(&HelperEvent::PointerClick);
-            }
-        }
+    fn check_hold_timeout(&mut self) {
+        let cap = self.should_capture_devices();
+        self.with_router_io(cap, |router, io| {
+            router.check_hold_timeout(io);
+        });
     }
 
     /// Read raw `libc::input_event` records from physical keyboard fd so `SYN_DROPPED (3)`
@@ -1155,8 +819,12 @@ impl HelperState {
                 continue;
             }
             if ev.type_ == EV_KEY {
-                self.handle_physical_key(kb_id, ev.code, ev.value);
-                if self.panic_bypass {
+                let cap = self.should_capture_devices();
+                let panic = self.with_router_io(cap, |router, io| {
+                    router.handle_physical_key(kb_id, ev.code, ev.value, io)
+                });
+                if panic {
+                    self.release_all_devices();
                     return false;
                 }
             }
@@ -1166,189 +834,29 @@ impl HelperState {
     }
 
     fn reconcile_after_syn_dropped(&mut self, kb_idx: usize) {
-        // Cancel any active hold (never keep a partial hold across dropped events).
-        self.abort_hold_passthrough(false);
-        if let Some(kb) = self.keyboards.get_mut(kb_idx) {
-            let kernel_pressed: HashSet<u16> = kb
+        let Some((kb_id, kernel_pressed)) = self.keyboards.get(kb_idx).map(|kb| {
+            let pressed: HashSet<u16> = kb
                 .device
                 .get_key_state()
                 .ok()
                 .map(|keys| keys.iter().map(|k| k.code()).collect())
                 .unwrap_or_default();
-            kb.pressed = kernel_pressed;
-        }
-        // Reconcile virtual keyboard pressed set against the union of ALL physical keyboards.
-        let union_phys: HashSet<u16> = self
-            .keyboards
-            .iter()
-            .flat_map(|kb| kb.pressed.iter().copied())
-            .collect();
-        let to_release: Vec<u16> = self
-            .virt_pressed
-            .iter()
-            .copied()
-            .filter(|c| !union_phys.contains(c))
-            .collect();
-        for c in to_release {
-            self.emit_key(c, 0);
-        }
-        self.emit_syn();
-        self.send_event(&HelperEvent::SynDroppedResync);
-    }
-
-    fn is_phys_pressed_with_hold_queue(&self, target_code: u16) -> bool {
-        let mut pressed = self.is_phys_pressed(target_code);
-        if let Some(ref hold) = self.active_hold {
-            for q in &hold.queued {
-                if q.code == target_code {
-                    match q.value {
-                        1 => pressed = true,
-                        0 => pressed = false,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        pressed
-    }
-
-    fn trigger_panic_release(&mut self) {
-        tracing::warn!("hardware emergency chord pressed -> releasing all keyboard grabs");
-        self.panic_bypass = true;
-        self.active_hold = None;
-        self.release_all_virtual_keys();
-        self.release_all_devices();
-        self.send_event(&HelperEvent::PanicReleased);
-    }
-
-    fn handle_physical_key(&mut self, kb_id: u64, code: u16, value: i32) {
-        // Hardware emergency chord: LCtrl + LAlt + LShift + Esc releases ALL grabs immediately,
-        // even if a hold transaction is currently in flight!
-        if value == 1
-            && code == KEY_ESC
-            && self.is_phys_pressed_with_hold_queue(KEY_LEFTCTRL)
-            && self.is_phys_pressed_with_hold_queue(KEY_LEFTALT)
-            && self.is_phys_pressed_with_hold_queue(KEY_LEFTSHIFT)
-        {
-            self.trigger_panic_release();
+            (kb.id, pressed)
+        }) else {
             return;
-        }
-
-        // If a hold transaction is already in flight, queue events WITHOUT mutating physical state
-        // prematurely so `replay_queued_events` processes them in exact chronological order!
-        let saturated_emit = if let Some(ref mut hold) = self.active_hold {
-            if hold.queued.len() < MAX_QUEUED_EVENTS {
-                hold.queued.push(QueuedKeyEvent { kb_id, code, value });
-                return;
-            }
-            Some(hold.trigger_code != KEY_ENTER)
-        } else {
-            None
         };
-        if let Some(emit_trig) = saturated_emit {
-            // Queue saturated -> release immediately to never lose user keystrokes.
-            self.abort_hold_passthrough(emit_trig);
-        }
-
-        // Update per-device pressed state.
-        if let Some(kb) = self.keyboards.iter_mut().find(|k| k.id == kb_id) {
-            match value {
-                1 => {
-                    kb.pressed.insert(code);
-                }
-                0 => {
-                    kb.pressed.remove(&code);
-                }
-                _ => {}
-            }
-        }
-
-        let (shift, ctrl, alt, meta) = self.current_mods();
-
-        let ctrl_shift_space = code == KEY_SPACE
-            && self.policy.hold_ctrl_shift_space
-            && ctrl
-            && shift
-            && !alt
-            && !meta;
-        let should_hold = value == 1
-            && self.policy.active
-            && (ctrl_shift_space
-                || (!ctrl
-                    && !alt
-                    && !meta
-                    && ((code == KEY_SPACE && self.policy.hold_space)
-                        || (code == KEY_ENTER && self.policy.hold_enter && !shift)
-                        || (code == KEY_BACKSPACE && self.policy.hold_backspace_undo && !shift)
-                        || self.policy.manual_key_code == Some(code))));
-
-        if should_hold {
-            let hold_id = self.next_hold_id;
-            self.next_hold_id = self.next_hold_id.wrapping_add(1).max(1);
-            let mods_at_start = self.snapshot_held_modifier_codes();
-            self.active_hold = Some(ActiveHold {
-                hold_id,
-                trigger_code: code,
-                started_at: Instant::now(),
-                mods_at_start,
-                queued: Vec::with_capacity(8),
-            });
-            self.send_event(&HelperEvent::KeyEvent {
-                code,
-                value,
-                hold_id: Some(hold_id),
-                shift,
-                ctrl,
-                alt,
-                meta,
-                capslock: self.capslock_led,
-            });
-            return;
-        }
-
-        // Normal key: forward press/release immediately (<0.1ms); compositor handles autorepeat.
-        if value == 1 {
-            self.emit_key(code, 1);
-            self.emit_syn();
-        } else if value == 0 && !self.is_phys_pressed(code) {
-            // Only release on virtual keyboard once NO physical keyboard still holds this key!
-            self.emit_key(code, 0);
-            self.emit_syn();
-        }
-
-        self.send_event(&HelperEvent::KeyEvent {
-            code,
-            value,
-            hold_id: None,
-            shift,
-            ctrl,
-            alt,
-            meta,
-            capslock: self.capslock_led,
+        let cap = self.should_capture_devices();
+        self.with_router_io(cap, |router, io| {
+            router.reconcile_after_syn_dropped(kb_id, kernel_pressed, io);
         });
     }
 
     fn remove_keyboards(&mut self, ids: &[u64]) {
-        let mut removed_keys: HashSet<u16> = HashSet::new();
-        self.keyboards.retain(|kb| {
-            if ids.contains(&kb.id) {
-                removed_keys.extend(kb.pressed.iter().copied());
-                false
-            } else {
-                true
-            }
+        self.keyboards.retain(|kb| !ids.contains(&kb.id));
+        let cap = self.should_capture_devices();
+        self.with_router_io(cap, |router, io| {
+            router.unregister_keyboards(ids, io);
         });
-        // Release any keys that were held ONLY by the disconnected keyboard(s)!
-        let mut released_any = false;
-        for code in removed_keys {
-            if !self.is_phys_pressed(code) && self.virt_pressed.contains(&code) {
-                self.emit_key(code, 0);
-                released_any = true;
-            }
-        }
-        if released_any {
-            self.emit_syn();
-        }
     }
 
     fn process_pointer(&mut self, ptr_idx: usize) -> bool {
@@ -1371,7 +879,10 @@ impl HelperState {
             }
         }
         if clicked {
-            self.send_event(&HelperEvent::PointerClick);
+            let cap = self.should_capture_devices();
+            self.with_router_io(cap, |router, io| {
+                router.on_pointer_click(io);
+            });
         }
         disconnected
     }
@@ -1384,7 +895,7 @@ impl HelperState {
         let mut evs = Vec::with_capacity(leds.len());
         for (code, val) in leds {
             if code == LedType::LED_CAPSL.0 {
-                self.capslock_led = val != 0;
+                self.router.capslock_led = val != 0;
             }
             evs.push(InputEvent::new(EventType::LED, code, val));
         }
@@ -1393,39 +904,21 @@ impl HelperState {
         }
     }
 
-    fn emit_key(&mut self, code: u16, value: i32) {
-        match value {
-            1 => {
-                self.virt_pressed.insert(code);
-            }
-            0 => {
-                self.virt_pressed.remove(&code);
-            }
-            _ => {}
-        }
-        self.uinput.emit_key(code, value);
-        self.uinput_burst_events += 1;
-    }
-
-    fn emit_syn(&mut self) {
-        self.uinput.emit_syn();
-        self.uinput_burst_events += 1;
-    }
-
-    fn release_all_virtual_keys(&mut self) {
-        let pressed: Vec<u16> = self.virt_pressed.drain().collect();
-        for code in pressed {
-            self.uinput.emit_key(code, 0);
-        }
-        self.emit_syn();
-    }
-
     fn release_all_devices(&mut self) {
-        self.release_all_virtual_keys();
+        let mut io = LiveRouterIo {
+            uinput: &mut self.uinput,
+            pointers: &mut self.pointers,
+            client: &mut self.client,
+            session_wake_fd: self.session_wake_fd,
+            capturing: false,
+            client_broken: false,
+        };
+        self.router.release_all_virtual_keys(&mut io);
         for kb in &mut self.keyboards {
             let _ = kb.device.ungrab();
         }
         self.keyboards.clear();
+        self.router.clear_keyboards();
         self.pointers.clear();
         self.busy_keyboards.clear();
         self.deferred_grab_paths.clear();
@@ -1435,6 +928,55 @@ impl HelperState {
         let Some(target_seat) = self.active_seat().map(str::to_string) else {
             return;
         };
+
+        // Multi-seat isolation: verify our virtual uinput keyboard belongs to the SAME seat as
+        // the active session BEFORE grabbing any physical keyboard on that seat!
+        let proxy_seat = seat_for_virtual_device(&self.proxy_sysname);
+        if proxy_seat != target_seat {
+            tracing::warn!(
+                target_seat = %target_seat,
+                proxy_seat = %proxy_seat,
+                proxy_sysname = %self.proxy_sysname,
+                "virtual uinput keyboard seat does not match active session seat; refusing to grab"
+            );
+            if !self.keyboards.is_empty() || !self.pointers.is_empty() {
+                self.release_all_devices();
+            }
+            return;
+        }
+
+        // Re-verify ALL already-grabbed keyboards & pointers on every rescan: if udev later
+        // tagged a hotplugged keyboard with a different `ID_SEAT` (e.g. `seat1`), release it NOW!
+        let grabbed_snapshot: Vec<(u64, PathBuf)> = self
+            .keyboards
+            .iter()
+            .map(|k| (k.id, k.path.clone()))
+            .collect();
+        let mismatched_kb_ids = select_mismatched_grabbed_ids(
+            &grabbed_snapshot,
+            &target_seat,
+            &proxy_seat,
+            probe_device_seat,
+        );
+        if !mismatched_kb_ids.is_empty() {
+            for kb in &mut self.keyboards {
+                if mismatched_kb_ids.contains(&kb.id) {
+                    tracing::warn!(
+                        path = %kb.path.display(),
+                        name = %kb.name,
+                        target_seat = %target_seat,
+                        proxy_seat = %proxy_seat,
+                        "releasing grabbed keyboard whose udev seat no longer matches"
+                    );
+                    let _ = kb.device.ungrab();
+                }
+            }
+            self.remove_keyboards(&mismatched_kb_ids);
+        }
+        self.pointers.retain(|ptr| {
+            let seat = probe_device_seat(&ptr.path);
+            seats_compatible_for_grab_state(&target_seat, &seat, &proxy_seat)
+        });
 
         let existing_kb: HashSet<PathBuf> = self.keyboards.iter().map(|k| k.path.clone()).collect();
         let existing_ptr: HashSet<PathBuf> = self.pointers.iter().map(|p| p.path.clone()).collect();
@@ -1464,10 +1006,6 @@ impl HelperState {
             if self.is_own_virtual_device(&path) {
                 continue;
             }
-            // Enforce strict seat isolation: ONLY capture devices belonging to the active session's seat!
-            if seat_for_device(&path) != target_seat {
-                continue;
-            }
             let Ok(mut dev) = Device::open(&path) else {
                 continue;
             };
@@ -1483,6 +1021,24 @@ impl HelperState {
                 && keys.contains(Key::KEY_SPACE)
                 && keys.contains(Key::KEY_ENTER);
             let is_pointer = !is_keyboard && keys.contains(Key::BTN_LEFT);
+            if !is_keyboard && !is_pointer {
+                continue;
+            }
+
+            // Enforce strict multi-seat isolation AFTER identifying keyboard/pointer:
+            // if udev hasn't created `/run/udev/data/c<maj>:<min>` yet on fresh hotplug, defer
+            // instead of assuming `seat0` (prevents grabbing a `seat1` keyboard during hotplug!).
+            match probe_device_seat(&path) {
+                DeviceSeat::PendingUdev => {
+                    self.deferred_grab_paths.insert(path);
+                    continue;
+                }
+                DeviceSeat::Resolved(ref phys_seat) => {
+                    if !seats_compatible_for_grab(&target_seat, phys_seat, &proxy_seat) {
+                        continue;
+                    }
+                }
+            }
 
             if is_keyboard {
                 if set_nonblocking(dev.as_raw_fd()).is_err() {
@@ -1499,7 +1055,7 @@ impl HelperState {
                 }
                 if let Ok(leds) = dev.get_led_state() {
                     if leds.contains(LedType::LED_CAPSL) {
-                        self.capslock_led = true;
+                        self.router.capslock_led = true;
                     }
                 }
                 match dev.grab() {
@@ -1508,10 +1064,12 @@ impl HelperState {
                         drain_raw_fd(dev.as_raw_fd());
                         let id = self.next_kb_id;
                         self.next_kb_id += 1;
+                        self.router.register_keyboard(id);
                         tracing::info!(
                             path = %path.display(),
                             name = %name,
                             seat = %target_seat,
+                            proxy_seat = %proxy_seat,
                             "grabbed physical keyboard"
                         );
                         self.keyboards.push(GrabbedKeyboard {
@@ -1520,7 +1078,6 @@ impl HelperState {
                             name,
                             device: dev,
                             dropping: false,
-                            pressed: HashSet::new(),
                         });
                     }
                     Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
@@ -1611,20 +1168,6 @@ fn poll_in(fd: i32) -> libc::pollfd {
         events: libc::POLLIN,
         revents: 0,
     }
-}
-
-fn is_modifier_code(code: u16) -> bool {
-    matches!(
-        code,
-        KEY_LEFTSHIFT
-            | KEY_RIGHTSHIFT
-            | KEY_LEFTCTRL
-            | KEY_RIGHTCTRL
-            | KEY_LEFTALT
-            | KEY_RIGHTALT
-            | KEY_LEFTMETA
-            | KEY_RIGHTMETA
-    )
 }
 
 fn install_signal_handlers() {

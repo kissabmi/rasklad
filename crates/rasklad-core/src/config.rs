@@ -201,6 +201,16 @@ impl RaskladConfig {
         PathBuf::from("rasklad.toml")
     }
 
+    /// Default path for persisting single-Undo word counts across sessions (used only when
+    /// `auto_learn_on_undo = true`). Stored right next to `config.toml`.
+    pub fn undo_state_path() -> PathBuf {
+        Self::undo_state_path_for(&Self::default_path())
+    }
+
+    pub fn undo_state_path_for(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("undo_state.toml")
+    }
+
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
         if !path.exists() {
             return Ok(Self::default());

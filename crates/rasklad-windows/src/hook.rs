@@ -4,13 +4,14 @@
 //! - O(1) atomic `HoldPolicyBits` decides instantly whether a trigger key should be held & queued
 //!   while the worker thread classifies, verifies UIA/focus, switches HKL, and executes `SendInput`.
 
+use crate::hold_queue::{EnqueueResult, HoldQueue};
 use crate::inject::{QueuedWinKey, RASKLAD_MAGIC_EXTRA_INFO};
 use rasklad_core::ModifierState;
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -25,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const REPLAY_DEADLINE: Duration = Duration::from_millis(220);
+const HARD_REPLAY_DEADLINE: Duration = Duration::from_millis(440);
 const MAX_QUEUED_KEYS: usize = 64;
 
 // Bitflags packed into AtomicU32 for lock-free O(1) hold decisions inside `LowLevelKeyboardProc`.
@@ -53,12 +55,10 @@ pub enum HookEvent {
     PointerClick,
 }
 
-/// Shared lock-free / minimal-contention bridge between hook thread and worker thread.
+/// Shared lock-free / synchronized bridge between hook thread and worker thread.
 pub struct HookBridge {
     pub policy_bits: AtomicU32,
-    pub active_hold_id: AtomicU64,
-    pub replaying_active: AtomicBool,
-    pub queued_keys: Mutex<Vec<QueuedWinKey>>,
+    pub hold_queue: HoldQueue<QueuedWinKey>,
     pub event_tx: Sender<HookEvent>,
 }
 
@@ -66,9 +66,7 @@ impl HookBridge {
     pub fn new(event_tx: Sender<HookEvent>) -> Self {
         Self {
             policy_bits: AtomicU32::new(0),
-            active_hold_id: AtomicU64::new(0),
-            replaying_active: AtomicBool::new(false),
-            queued_keys: Mutex::new(Vec::with_capacity(16)),
+            hold_queue: HoldQueue::new(),
             event_tx,
         }
     }
@@ -77,20 +75,36 @@ impl HookBridge {
         self.policy_bits.store(bits, Ordering::Release);
     }
 
-    /// Take all keys queued while `replaying_active` was true, keeping `replaying_active` true
-    /// until the caller finishes emitting them and calls `finish_replay()`.
-    pub fn drain_queued_keys(&self) -> Vec<QueuedWinKey> {
-        self.queued_keys
-            .lock()
-            .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default()
+    #[inline]
+    pub fn is_replaying(&self) -> bool {
+        self.hold_queue.is_replaying()
     }
 
-    pub fn finish_replay(&self, hold_id: u64) {
-        let _ =
-            self.active_hold_id
-                .compare_exchange(hold_id, 0, Ordering::AcqRel, Ordering::Acquire);
-        self.replaying_active.store(false, Ordering::Release);
+    pub fn try_begin_hold(&self, hold_id: u64) -> bool {
+        self.hold_queue.try_begin_hold(hold_id)
+    }
+
+    pub fn try_claim_for_replay(&self, hold_id: u64) -> bool {
+        self.hold_queue.try_claim_for_replay(hold_id)
+    }
+
+    pub fn is_replaying_hold(&self, hold_id: u64) -> bool {
+        self.hold_queue.is_replaying_hold(hold_id)
+    }
+
+    pub fn try_enqueue(&self, expected_hold_id: u64, key: QueuedWinKey) -> EnqueueResult {
+        self.hold_queue
+            .try_enqueue(expected_hold_id, key, MAX_QUEUED_KEYS)
+    }
+
+    pub fn expire_hold(&self, expected_hold_id: u64, force: bool) -> bool {
+        self.hold_queue.expire_hold(expected_hold_id, force)
+    }
+
+    /// Atomically drain queued keys for `<= hold_id`, OR close `hold_id` under the SAME mutex
+    /// once no queued keys remain — eliminates any race between draining and closing the queue!
+    pub fn drain_or_finish(&self, hold_id: u64) -> Option<Vec<QueuedWinKey>> {
+        self.hold_queue.drain_or_finish(hold_id)
     }
 }
 
@@ -98,6 +112,7 @@ struct HookThreadLocal {
     phys_pressed: HashSet<u32>,
     capslock_on: bool,
     suppress_up_vk: Option<u32>,
+    active_hold_id: Option<u64>,
     hold_started_at: Option<Instant>,
     next_hold_id: u64,
 }
@@ -109,6 +124,7 @@ impl HookThreadLocal {
             phys_pressed: HashSet::with_capacity(16),
             capslock_on,
             suppress_up_vk: None,
+            active_hold_id: None,
             hold_started_at: None,
             next_hold_id: 1,
         }
@@ -214,32 +230,58 @@ unsafe extern "system" fn low_level_keyboard_proc(
             loc.phys_pressed.remove(&kb.vkCode);
         }
 
-        // If a replacement is currently in flight on worker thread, queue subsequent physical keys!
-        if bridge.replaying_active.load(Ordering::Acquire) {
-            let timed_out = loc
-                .hold_started_at
-                .is_some_and(|t| now.duration_since(t) >= REPLAY_DEADLINE);
-            if !timed_out {
-                // Consume the matching key-up of the suppressed trigger without re-queuing it!
-                if is_up && loc.suppress_up_vk == Some(kb.vkCode) {
-                    loc.suppress_up_vk = None;
-                    return true;
-                }
-                if let Ok(mut q) = bridge.queued_keys.try_lock() {
-                    if q.len() < MAX_QUEUED_KEYS {
-                        q.push(QueuedWinKey {
+        // If a replacement is currently in flight on worker thread, re-verify `expected_hid`
+        // under the SAME synchronization as `drain_or_finish` before suppressing & queuing!
+        if let Some(expected_hid) = loc.active_hold_id {
+            if !bridge.is_replaying() {
+                loc.active_hold_id = None;
+                loc.hold_started_at = None;
+            } else {
+                let elapsed = loc
+                    .hold_started_at
+                    .map(|t| now.duration_since(t))
+                    .unwrap_or_default();
+                let hard_deadline_reached = elapsed >= HARD_REPLAY_DEADLINE;
+                let expired = if hard_deadline_reached {
+                    bridge.expire_hold(expected_hid, true)
+                } else if elapsed >= REPLAY_DEADLINE {
+                    bridge.expire_hold(expected_hid, false)
+                } else {
+                    false
+                };
+                if expired {
+                    // Deadline expired -> stop suppressing new input.
+                    loc.active_hold_id = None;
+                    loc.hold_started_at = None;
+                } else if !hard_deadline_reached {
+                    // Consume the matching key-up of the suppressed trigger without re-queuing it!
+                    if is_up && loc.suppress_up_vk == Some(kb.vkCode) {
+                        loc.suppress_up_vk = None;
+                        return true;
+                    }
+                    match bridge.try_enqueue(
+                        expected_hid,
+                        QueuedWinKey {
                             vk: kb.vkCode as u16,
                             scan: kb.scanCode as u16,
                             extended,
                             is_up,
-                        });
-                        return true;
+                        },
+                    ) {
+                        EnqueueResult::Queued => return true,
+                        EnqueueResult::HoldClosed => {
+                            // Worker already drained & closed this hold -> pass key through normally!
+                            loc.active_hold_id = None;
+                            loc.hold_started_at = None;
+                        }
+                        EnqueueResult::QueueFull | EnqueueResult::Contended => {
+                            if bridge.expire_hold(expected_hid, true) {
+                                loc.active_hold_id = None;
+                                loc.hold_started_at = None;
+                            }
+                        }
                     }
                 }
-            } else {
-                // Deadline expired -> let worker flush queued keys; stop suppressing new input.
-                bridge.replaying_active.store(false, Ordering::Release);
-                loc.hold_started_at = None;
             }
         }
 
@@ -302,22 +344,23 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
         if should_hold {
             let hold_id = loc.next_hold_id;
-            loc.next_hold_id = loc.next_hold_id.wrapping_add(1).max(1);
-            loc.hold_started_at = Some(now);
-            loc.suppress_up_vk = Some(kb.vkCode);
-            bridge.active_hold_id.store(hold_id, Ordering::Release);
-            bridge.replaying_active.store(true, Ordering::Release);
-            let _ = bridge.event_tx.send(HookEvent::Key {
-                vk,
-                scan: kb.scanCode as u16,
-                extended,
-                is_down,
-                is_repeat,
-                mods,
-                hold_id: Some(hold_id),
-                at: now,
-            });
-            return true;
+            if bridge.try_begin_hold(hold_id) {
+                loc.next_hold_id = loc.next_hold_id.wrapping_add(1).max(1);
+                loc.active_hold_id = Some(hold_id);
+                loc.hold_started_at = Some(now);
+                loc.suppress_up_vk = Some(kb.vkCode);
+                let _ = bridge.event_tx.send(HookEvent::Key {
+                    vk,
+                    scan: kb.scanCode as u16,
+                    extended,
+                    is_down,
+                    is_repeat,
+                    mods,
+                    hold_id: Some(hold_id),
+                    at: now,
+                });
+                return true;
+            }
         }
 
         let _ = bridge.event_tx.send(HookEvent::Key {

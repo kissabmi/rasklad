@@ -8,7 +8,8 @@ use crate::atspi::AtspiMonitor;
 use crate::backends::x11::X11Backend;
 use crate::backends::{DesktopBackend, WindowInfo};
 use rasklad_core::{
-    Engine, EngineAction, FieldState, Layout, ModifierState, PhysicalKey, RaskladConfig,
+    load_undo_once_words, save_undo_once_words, Engine, EngineAction, FieldState, Layout,
+    ModifierState, PhysicalKey, RaskladConfig,
 };
 use rasklad_ipc::{AgentStatus, ControlRequest};
 use std::collections::HashSet;
@@ -58,8 +59,13 @@ pub fn run_unprivileged_x11_loop(
 
     let initial_layout = backend.current_layout().unwrap_or(Layout::En);
     let atspi = AtspiMonitor::start();
+    let config_path = RaskladConfig::default_path();
+    let undo_state_path = RaskladConfig::undo_state_path_for(&config_path);
     // CRITICAL: `can_hold_enter = false` in passive XI2 mode!
     let mut engine = Engine::new(config, initial_layout, false);
+    if engine.config().auto_learn_on_undo {
+        engine.seed_prior_undo_words(load_undo_once_words(&undo_state_path));
+    }
     if let Some(win) = backend.active_window() {
         let fs = if atspi.is_available() {
             atspi.current_field_state()
@@ -102,10 +108,12 @@ pub fn run_unprivileged_x11_loop(
                     }
                 }
                 ControlRequest::ReloadConfig => {
-                    if let Ok(new_cfg) =
-                        RaskladConfig::load_or_default(&RaskladConfig::default_path())
-                    {
+                    if let Ok(new_cfg) = RaskladConfig::load_or_default(&config_path) {
+                        let learn = new_cfg.auto_learn_on_undo;
                         engine.update_config(new_cfg, active_app.as_deref());
+                        if learn {
+                            engine.seed_prior_undo_words(load_undo_once_words(&undo_state_path));
+                        }
                     }
                 }
                 ControlRequest::ConvertSelection => {
@@ -166,8 +174,16 @@ pub fn run_unprivileged_x11_loop(
                     }
                     let mods = mods_from_pressed(&pressed, capslock);
                     let key = PhysicalKey::from_evdev(evdev_code);
+                    let layout_before = engine.layout();
                     let action = engine.on_key_down(key, mods, now);
-                    handle_x11_action(&mut backend, &mut engine, action);
+                    handle_x11_action(
+                        &mut backend,
+                        &mut engine,
+                        layout_before,
+                        action,
+                        &config_path,
+                        &undo_state_path,
+                    );
                 }
                 Event::XinputRawKeyRelease(kr) => {
                     if xtest_device_ids.contains(&kr.sourceid) {
@@ -176,8 +192,16 @@ pub fn run_unprivileged_x11_loop(
                     let evdev_code = (kr.detail as u16).saturating_sub(X11_KEYCODE_OFFSET);
                     pressed.remove(&evdev_code);
                     let key = PhysicalKey::from_evdev(evdev_code);
+                    let layout_before = engine.layout();
                     let action = engine.on_key_up(key, now);
-                    handle_x11_action(&mut backend, &mut engine, action);
+                    handle_x11_action(
+                        &mut backend,
+                        &mut engine,
+                        layout_before,
+                        action,
+                        &config_path,
+                        &undo_state_path,
+                    );
                 }
                 _ => {}
             }
@@ -204,7 +228,14 @@ fn discover_xtest_device_ids(conn: &RustConnection) -> HashSet<u16> {
     ids
 }
 
-fn handle_x11_action(backend: &mut X11Backend, engine: &mut Engine, action: EngineAction) {
+fn handle_x11_action(
+    backend: &mut X11Backend,
+    engine: &mut Engine,
+    layout_before: Layout,
+    action: EngineAction,
+    config_path: &std::path::Path,
+    undo_state_path: &std::path::Path,
+) {
     match action {
         EngineAction::Pass => {}
         EngineAction::ConvertSelection => {
@@ -214,6 +245,7 @@ fn handle_x11_action(backend: &mut X11Backend, engine: &mut Engine, action: Engi
             if plan.switch_layout
                 && !matches!(backend.set_layout(plan.target_layout, None), Ok(true))
             {
+                engine.rollback_unconfirmed_replacement(layout_before);
                 return;
             }
             let strokes: Vec<(u16, bool)> = plan
@@ -223,15 +255,23 @@ fn handle_x11_action(backend: &mut X11Backend, engine: &mut Engine, action: Engi
                 .collect();
             let extra_trigger = usize::from(!plan.is_manual && plan.trigger.is_some());
             let trig_code = plan.trigger.and_then(|k| k.to_evdev());
-            let _ = backend.xtest_emit_keys(
-                plan.backspaces + extra_trigger,
-                &strokes,
-                trig_code,
-                plan.toggle_capslock,
-            );
+            if backend
+                .xtest_emit_keys(
+                    plan.backspaces + extra_trigger,
+                    &strokes,
+                    trig_code,
+                    plan.toggle_capslock,
+                )
+                .is_err()
+            {
+                engine.rollback_unconfirmed_replacement(layout_before);
+            }
         }
         EngineAction::Undo(plan) => {
-            let _ = backend.set_layout(plan.target_layout, None);
+            if !matches!(backend.set_layout(plan.target_layout, None), Ok(true)) {
+                engine.rollback_unconfirmed_undo(layout_before, false);
+                return;
+            }
             let strokes: Vec<(u16, bool)> = plan
                 .restore_strokes
                 .iter()
@@ -239,13 +279,33 @@ fn handle_x11_action(backend: &mut X11Backend, engine: &mut Engine, action: Engi
                 .collect();
             let bs = plan.backspaces.saturating_sub(1);
             let trig_code = plan.trigger.and_then(|k| k.to_evdev());
-            let _ = backend.xtest_emit_keys(bs, &strokes, trig_code, plan.toggle_capslock);
+            if backend
+                .xtest_emit_keys(bs, &strokes, trig_code, plan.toggle_capslock)
+                .is_err()
+            {
+                engine.rollback_unconfirmed_undo(layout_before, false);
+                return;
+            }
             if let Some(ref w) = plan.persist_ignore_word {
-                let _ = engine.config().save(&RaskladConfig::default_path());
-                tracing::info!(
-                    word_len = w.len(),
-                    "persisted ignore word after repeated Undo"
-                );
+                match engine.config().save(config_path) {
+                    Ok(()) => {
+                        let _ = save_undo_once_words(undo_state_path, &engine.undo_once_words());
+                        tracing::info!(
+                            word_len = w.len(),
+                            "persisted ignore word after repeated Undo"
+                        );
+                    }
+                    Err(e) => {
+                        engine.keep_word_in_undo_once(w);
+                        tracing::warn!(
+                            path = %config_path.display(),
+                            err = %e,
+                            "failed to save config.toml after repeated Undo; keeping word in undo_state.toml"
+                        );
+                    }
+                }
+            } else if engine.config().auto_learn_on_undo {
+                let _ = save_undo_once_words(undo_state_path, &engine.undo_once_words());
             }
         }
     }

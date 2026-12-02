@@ -32,10 +32,11 @@ use crate::tap::{
 };
 use crate::tray::{query_frontmost_app_main, run_main_app_loop, update_menu_bar, MainThreadBroker};
 use rasklad_core::{
-    AppProfile, Engine, EngineAction, FieldState, LanguageModels, Layout, PhysicalKey,
-    RaskladConfig,
+    load_undo_once_words, save_undo_once_words, AppProfile, Engine, EngineAction, FieldState,
+    LanguageModels, Layout, PhysicalKey, RaskladConfig,
 };
 use rasklad_ipc::{agent_control_socket_path, AgentStatus, ControlRequest, ControlResponse};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -55,6 +56,7 @@ pub fn run_agent(opts: MacAgentOptions) -> Result<(), String> {
     let _ = LanguageModels::global();
 
     let config_path = RaskladConfig::default_path();
+    let undo_state_path = RaskladConfig::undo_state_path_for(&config_path);
     let config = RaskladConfig::load_or_default(&config_path)
         .map_err(|e| format!("failed to load config {}: {e}", config_path.display()))?;
     let show_tray = config.show_tray && !opts.no_tray;
@@ -86,6 +88,9 @@ pub fn run_agent(opts: MacAgentOptions) -> Result<(), String> {
 
     // Hold Enter stays disabled (`can_hold_enter = false`) on macOS until live Mac verification.
     let mut engine = Engine::new(config.clone(), initial_layout, false);
+    if engine.config().auto_learn_on_undo {
+        engine.seed_prior_undo_words(load_undo_once_words(&undo_state_path));
+    }
     engine.set_ru_variant(initial_ru_variant);
     engine.set_focus(
         initial_focus.bundle_id.as_deref(),
@@ -206,6 +211,8 @@ fn run_worker_loop(
         }
     }
 
+    let config_path = RaskladConfig::default_path();
+    let undo_state_path = RaskladConfig::undo_state_path_for(&config_path);
     let mut undo_armed = false;
     let mut last_closed_hold_id: u64 = 0;
     let mut last_poll = Instant::now();
@@ -258,10 +265,12 @@ fn run_worker_loop(
                     }
                 }
                 ControlRequest::ReloadConfig => {
-                    if let Ok(new_cfg) =
-                        RaskladConfig::load_or_default(&RaskladConfig::default_path())
-                    {
+                    if let Ok(new_cfg) = RaskladConfig::load_or_default(&config_path) {
+                        let learn = new_cfg.auto_learn_on_undo;
                         engine.update_config(new_cfg, live_focus.bundle_id.as_deref());
+                        if learn {
+                            engine.seed_prior_undo_words(load_undo_once_words(&undo_state_path));
+                        }
                         undo_armed = false;
                     }
                 }
@@ -273,6 +282,17 @@ fn run_worker_loop(
                     {
                         continue;
                     }
+                    // Suspend new trigger holds AND close/drain any already-active hold BEFORE
+                    // running synchronous clipboard conversion (which is checked before tap
+                    // events in this loop) so the 220 ms watchdog NEVER drops queued keys!
+                    tap_shared.set_policy_bits(0);
+                    release_active_hold_before_blocking_op(
+                        &tap_shared,
+                        &mut consumers,
+                        &mut engine,
+                        &mut undo_armed,
+                        &mut last_closed_hold_id,
+                    );
                     let res = convert_selected_text(
                         &broker,
                         engine.config(),
@@ -368,9 +388,11 @@ fn run_worker_loop(
                             let same = verify_target_only(&broker, &live_focus);
                             close_hold_passthrough(
                                 hid,
+                                focus_epoch,
                                 keycode,
                                 raw_flags,
                                 same,
+                                false,
                                 &tap_shared,
                                 &mut consumers,
                                 &mut engine,
@@ -405,12 +427,22 @@ fn run_worker_loop(
                             preferred_en_id.as_deref(),
                             preferred_ru_id.as_deref(),
                             &mut undo_armed,
+                            &config_path,
+                            &undo_state_path,
                         );
                         last_closed_hold_id = last_closed_hold_id.max(hid);
                     } else {
                         match action {
                             EngineAction::Pass => {}
                             EngineAction::ConvertSelection => {
+                                tap_shared.set_policy_bits(0);
+                                release_active_hold_before_blocking_op(
+                                    &tap_shared,
+                                    &mut consumers,
+                                    &mut engine,
+                                    &mut undo_armed,
+                                    &mut last_closed_hold_id,
+                                );
                                 let _ = convert_selected_text(
                                     &broker,
                                     engine.config(),
@@ -589,6 +621,8 @@ fn handle_held_action(
     preferred_en_id: Option<&str>,
     preferred_ru_id: Option<&str>,
     undo_armed: &mut bool,
+    config_path: &Path,
+    undo_state_path: &Path,
 ) {
     let hold_still_active = || -> bool {
         tap_shared.active_hold_id.load(Ordering::Acquire) == hold_id
@@ -629,9 +663,11 @@ fn handle_held_action(
             let same = verify_target_live(false).is_some();
             close_hold_passthrough(
                 hold_id,
+                hold_epoch,
                 trigger_kc,
                 trigger_flags,
                 same,
+                false,
                 tap_shared,
                 consumers,
                 engine,
@@ -639,15 +675,43 @@ fn handle_held_action(
         }
         EngineAction::ConvertSelection => {
             *undo_armed = false;
-            let _ = convert_selected_text(
-                broker,
-                engine.config(),
-                engine.ru_variant(),
-                Some(expected_focus),
-                None,
+            // 1. Instant non-blocking validity check while hold is active (ZERO slow AX IPC
+            //    under the 220 ms hold watchdog!).
+            let still_valid_fast = hold_still_active() && !is_secure_input_enabled();
+            let editable_ok = expected_focus.field_state != FieldState::Password
+                && (!strict_pwd || expected_focus.field_state == FieldState::EditableNormal);
+            let bound_focus = (still_valid_fast && editable_ok).then(|| expected_focus.clone());
+
+            // 2. Suspend new trigger holds FIRST, then immediately release/drain the active hold
+            //    queue BEFORE any blocking AXSelectedText / clipboard I/O so neither a slow AX
+            //    timeout nor the 250 ms paste wait can ever trigger the 220 ms watchdog!
+            //    Pass `drop_enter = true` because focus was not verified via synchronous AX here,
+            //    so a queued Enter can NEVER leak into a programmatically focused window.
+            tap_shared.set_policy_bits(0);
+            finish_hold_drain(
+                hold_id,
+                still_valid_fast,
+                tap_shared,
+                consumers,
+                engine,
+                true,
             );
-            let same = verify_target_live(false).is_some();
-            finish_hold_drain(hold_id, same, tap_shared, consumers, engine, false);
+
+            // 3. Re-verify focus_epoch & Secure Input AFTER closing hold, then read & convert
+            //    `AXSelectedText` strictly bound to the verified `MacFocusSnapshot` (`CFEqual`).
+            if let Some(bound) = bound_focus {
+                if tap_shared.focus_epoch.load(Ordering::Acquire) == hold_epoch
+                    && !is_secure_input_enabled()
+                {
+                    let _ = convert_selected_text(
+                        broker,
+                        engine.config(),
+                        engine.ru_variant(),
+                        Some(&bound),
+                        None,
+                    );
+                }
+            }
         }
         EngineAction::Replace(plan) => {
             let mut applied = false;
@@ -798,8 +862,30 @@ fn handle_held_action(
                             let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
                             applied =
                                 send_replacement(plan.backspaces, &plan.restore_text, trig_kc);
-                            if applied && plan.persist_ignore_word.is_some() {
-                                let _ = engine.config().save(&RaskladConfig::default_path());
+                            if applied {
+                                if let Some(ref w) = plan.persist_ignore_word {
+                                    match engine.config().save(config_path) {
+                                        Ok(()) => {
+                                            let _ = save_undo_once_words(
+                                                undo_state_path,
+                                                &engine.undo_once_words(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            engine.keep_word_in_undo_once(w);
+                                            tracing::warn!(
+                                                path = %config_path.display(),
+                                                err = %e,
+                                                "failed to save config.toml after repeated Undo; keeping word in undo_state.toml"
+                                            );
+                                        }
+                                    }
+                                } else if engine.config().auto_learn_on_undo {
+                                    let _ = save_undo_once_words(
+                                        undo_state_path,
+                                        &engine.undo_once_words(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -851,28 +937,139 @@ fn verify_target_only(broker: &MainThreadBroker, expected: &MacFocusSnapshot) ->
     expected.same_target(&live)
 }
 
+/// Before running a long synchronous operation (e.g. IPC `ControlRequest::ConvertSelection`
+/// processed ahead of tap events), ensure any already-active hold is cleanly passed through and
+/// closed WITHOUT performing synchronous AX IPC before closing the hold, so the 220 ms tap
+/// watchdog cannot expire and drop suppressed keys.
+fn release_active_hold_before_blocking_op(
+    tap_shared: &TapShared,
+    consumers: &mut TapConsumers,
+    engine: &mut Engine,
+    undo_armed: &mut bool,
+    last_closed_hold_id: &mut u64,
+) {
+    // Wait briefly (<= 2 ms) for any in-flight 0-ms `tap_callback` that may have observed
+    // non-zero `policy_bits` right before `set_policy_bits(0)` to finish publishing to `event_rx`.
+    let spin_deadline = Instant::now() + Duration::from_millis(2);
+    while tap_shared.tap_in_cb.load(Ordering::SeqCst) && Instant::now() < spin_deadline {
+        std::hint::spin_loop();
+    }
+    if tap_shared.active_hold_id.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+
+    while let Ok(ev) = consumers.event_rx.pop() {
+        match ev {
+            TapEvent::PointerClick | TapEvent::ForeignSyntheticReset => {
+                engine.on_pointer_or_external_reset();
+                *undo_armed = false;
+            }
+            TapEvent::TapDisabled { .. } => {
+                engine.clear_all_buffers();
+                *undo_armed = false;
+                drain_queued_discard_all(consumers);
+            }
+            TapEvent::HoldTimedOut { hold_id } => {
+                engine.clear_all_buffers();
+                *undo_armed = false;
+                // Do not perform synchronous AX IPC here; hold already timed out, so discard
+                // stale queued keys safely before the blocking operation begins.
+                drain_queued_discard_for(consumers, hold_id);
+                *last_closed_hold_id = (*last_closed_hold_id).max(hold_id);
+            }
+            TapEvent::Key {
+                keycode,
+                is_down,
+                is_repeat,
+                mods,
+                raw_flags,
+                secondary_fn,
+                hold_id,
+                focus_epoch,
+                at,
+            } => {
+                if let Some(hid) = hold_id {
+                    // Instant non-blocking validity check (ZERO AX IPC before closing hold):
+                    // verify `active_hold_id` is still `hid` AND `focus_epoch` is unchanged.
+                    let still_valid = tap_shared.active_hold_id.load(Ordering::Acquire) == hid
+                        && tap_shared.focus_epoch.load(Ordering::Acquire) == focus_epoch
+                        && !is_secure_input_enabled();
+                    if mods.ctrl && mods.shift {
+                        finish_hold_drain(hid, still_valid, tap_shared, consumers, engine, true);
+                    } else {
+                        close_hold_passthrough(
+                            hid,
+                            focus_epoch,
+                            keycode,
+                            raw_flags,
+                            still_valid,
+                            true,
+                            tap_shared,
+                            consumers,
+                            engine,
+                        );
+                    }
+                    *undo_armed = false;
+                    *last_closed_hold_id = (*last_closed_hold_id).max(hid);
+                } else if is_repeat || secondary_fn {
+                    engine.clear_all_buffers();
+                    *undo_armed = false;
+                } else {
+                    let key = PhysicalKey::from_macos_keycode(keycode);
+                    let layout_before = engine.layout();
+                    let act = if is_down {
+                        engine.on_key_down(key, mods, at)
+                    } else {
+                        engine.on_key_up(key, at)
+                    };
+                    match act {
+                        EngineAction::Replace(_) => {
+                            engine.rollback_unconfirmed_replacement(layout_before);
+                            *undo_armed = false;
+                        }
+                        EngineAction::Undo(_) => {
+                            engine.rollback_unconfirmed_undo(layout_before, false);
+                            *undo_armed = false;
+                        }
+                        EngineAction::Pass | EngineAction::ConvertSelection => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Defensive fallback if `active_hold_id` is still set (e.g. event ring dropped its key):
+    // close & discard without blocking AX IPC and never leak Enter.
+    let rem_hid = tap_shared.active_hold_id.load(Ordering::SeqCst);
+    if rem_hid != 0 {
+        finish_hold_drain(rem_hid, false, tap_shared, consumers, engine, true);
+        *undo_armed = false;
+        *last_closed_hold_id = (*last_closed_hold_id).max(rem_hid);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn close_hold_passthrough(
     hold_id: u64,
+    hold_epoch: u64,
     trigger_kc: u16,
     trigger_flags: CGEventFlags,
     same_target: bool,
+    force_drop_enter: bool,
     tap_shared: &TapShared,
     consumers: &mut TapConsumers,
     engine: &mut Engine,
 ) {
-    if same_target {
+    let hold_still_active = tap_shared.active_hold_id.load(Ordering::Acquire) == hold_id
+        && tap_shared.focus_epoch.load(Ordering::Acquire) == hold_epoch;
+    let can_emit = same_target && hold_still_active && !is_secure_input_enabled();
+    let drop_enter = force_drop_enter || !can_emit || trigger_kc == KVK_RETURN;
+    if can_emit && !(force_drop_enter && trigger_kc == KVK_RETURN) {
         let _ = send_passthrough_key(trigger_kc, trigger_flags);
-    } else {
+    } else if !can_emit {
         engine.clear_all_buffers();
     }
-    finish_hold_drain(
-        hold_id,
-        same_target,
-        tap_shared,
-        consumers,
-        engine,
-        !same_target || trigger_kc == KVK_RETURN,
-    );
+    finish_hold_drain(hold_id, can_emit, tap_shared, consumers, engine, drop_enter);
 }
 
 /// Safely close a hold without dropping or reordering keys between the last pop and tap release:

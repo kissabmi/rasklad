@@ -41,6 +41,18 @@ pub struct UndoPlan {
     pub trigger: Option<PhysicalKey>,
     pub toggle_capslock: bool,
     pub persist_ignore_word: Option<String>,
+    /// Lowercase source word associated with this Undo, used to apply deferred
+    /// `auto_learn_on_undo` learning only after async confirmation (e.g. Linux helper).
+    pub undo_word: Option<String>,
+}
+
+/// Outcome returned by `Engine::confirm_undo_learning` when an async platform layer confirms
+/// that an Undo replacement completed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoLearnOutcome {
+    None,
+    SessionIgnored(String),
+    PromotedToPersistent(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,6 +90,9 @@ pub struct Engine {
     /// Tracks a word newly promoted to persistent ignore by the most recent `try_build_undo`
     /// so `rollback_unconfirmed_undo` can cleanly revert premature learning.
     last_undo_added_persistent: Option<String>,
+    /// When true (async helper IPC on Linux), `try_build_undo` does NOT apply `auto_learn_on_undo`
+    /// until `confirm_undo_learning` is called after helper confirmation (`applied == true`).
+    defer_undo_learning: bool,
 }
 
 impl Engine {
@@ -103,7 +118,16 @@ impl Engine {
             last_shift_tap: None,
             total_corrections: 0,
             last_undo_added_persistent: None,
+            defer_undo_learning: false,
         }
+    }
+
+    pub fn set_defer_undo_learning(&mut self, defer: bool) {
+        self.defer_undo_learning = defer;
+    }
+
+    pub fn is_session_ignored(&self, word: &str) -> bool {
+        self.undo.is_session_ignored(&word.trim().to_lowercase())
     }
 
     pub fn seed_prior_undo_words<I: IntoIterator<Item = String>>(&mut self, words: I) {
@@ -234,12 +258,49 @@ impl Engine {
         self.last_shift_tap = None;
     }
 
-    /// Roll back an unconfirmed replacement (e.g. helper rejected an expired `hold_id`)
-    /// so Undo cannot later revert a replacement that never happened!
+    /// Roll back an unconfirmed replacement (e.g. helper rejected an expired `hold_id` or aborted
+    /// BEFORE emitting any keystrokes) so Undo cannot later revert a replacement that never happened!
     pub fn rollback_unconfirmed_replacement(&mut self, layout_before: Layout) {
         self.layout = layout_before;
         self.total_corrections = self.total_corrections.saturating_sub(1);
         self.clear_all_buffers();
+    }
+
+    /// Handle a replacement that aborted mid-burst AFTER at least one Backspace / replacement key
+    /// was already emitted: never arm Undo, clear buffers, decrement `total_corrections`, and sync
+    /// `layout` to the real OS `actual_layout` instead of blindly reverting to `layout_before`.
+    pub fn abort_partial_replacement(&mut self, actual_layout: Layout) {
+        self.layout = actual_layout;
+        self.total_corrections = self.total_corrections.saturating_sub(1);
+        self.clear_all_buffers();
+    }
+
+    /// Keep a promoted word in `undo_once_words()` when saving `config.toml` failed, so it is
+    /// not dropped from `undo_state.toml` on later saves and can still be promoted after restart.
+    pub fn keep_word_in_undo_once(&mut self, word: &str) {
+        self.undo.keep_in_undo_once(word);
+    }
+
+    /// Commit deferred `auto_learn_on_undo` learning AFTER an async platform layer (Linux helper)
+    /// confirms that the Undo replacement actually applied (`applied == true` / `Completed`).
+    pub fn confirm_undo_learning(&mut self, word: Option<&str>) -> UndoLearnOutcome {
+        self.undo.clear_last_taken();
+        if !self.config.auto_learn_on_undo {
+            return UndoLearnOutcome::None;
+        }
+        let Some(raw) = word else {
+            return UndoLearnOutcome::None;
+        };
+        let norm = raw.trim().to_lowercase();
+        if norm.is_empty() {
+            return UndoLearnOutcome::None;
+        }
+        if self.undo.apply_confirmed_undo_learning(&norm) {
+            self.add_persistent_ignore(&norm);
+            UndoLearnOutcome::PromotedToPersistent(norm)
+        } else {
+            UndoLearnOutcome::SessionIgnored(norm)
+        }
     }
 
     /// Roll back an unconfirmed Undo (e.g. unheld key, TIS mismatch, or aborted injection):
@@ -611,23 +672,33 @@ impl Engine {
     }
 
     fn try_build_undo(&mut self, is_immediate_backspace: bool) -> Option<UndoPlan> {
-        let (snap, should_persist) = self.undo.take_undo(
-            self.focus_epoch,
-            is_immediate_backspace,
-            self.config.auto_learn_on_undo,
-        )?;
         self.last_undo_added_persistent = None;
-        let persist_ignore_word = if should_persist {
-            let norm = snap.original_word_lower.trim().to_lowercase();
-            let already_persistent = self.persistent_ignore.contains(&norm);
-            self.add_persistent_ignore(&norm);
-            if !already_persistent && !norm.is_empty() {
-                self.last_undo_added_persistent = Some(norm.clone());
-            }
-            Some(snap.original_word_lower.clone())
+        let (snap, persist_ignore_word) = if self.defer_undo_learning {
+            let snap = self
+                .undo
+                .take_undo_deferred(self.focus_epoch, is_immediate_backspace)?;
+            (snap, None)
         } else {
-            None
+            let (snap, should_persist) = self.undo.take_undo(
+                self.focus_epoch,
+                is_immediate_backspace,
+                self.config.auto_learn_on_undo,
+            )?;
+            let persist_ignore_word = if should_persist {
+                let norm = snap.original_word_lower.trim().to_lowercase();
+                let already_persistent = self.persistent_ignore.contains(&norm);
+                self.add_persistent_ignore(&norm);
+                if !already_persistent && !norm.is_empty() {
+                    self.last_undo_added_persistent = Some(norm.clone());
+                }
+                Some(snap.original_word_lower.clone())
+            } else {
+                None
+            };
+            (snap, persist_ignore_word)
         };
+        let undo_word =
+            (!snap.original_word_lower.is_empty()).then(|| snap.original_word_lower.clone());
         let restore_text = decode_strokes_with_variant(
             &snap.original_strokes,
             snap.original_layout,
@@ -643,6 +714,7 @@ impl Engine {
             trigger: snap.trigger,
             toggle_capslock: snap.toggled_capslock,
             persist_ignore_word,
+            undo_word,
         })
     }
 }
@@ -689,6 +761,51 @@ mod tests {
         assert_eq!(engine.total_corrections(), 1);
         assert!(!engine.config().ignore_words.iter().any(|w| w == "ghbdtn"));
         assert!(!engine.undo.is_session_ignored("ghbdtn"));
+        assert_eq!(engine.undo_once_words(), vec!["ghbdtn".to_string()]);
+    }
+
+    #[test]
+    fn deferred_undo_learning_only_applies_after_explicit_confirmation() {
+        let cfg = RaskladConfig {
+            strict_password_guard: false,
+            auto_learn_on_undo: true,
+            ..Default::default()
+        };
+        let mut engine = Engine::new(cfg, Layout::En, true);
+        engine.set_defer_undo_learning(true);
+        engine.set_focus(Some("notes"), FieldState::EditableNormal);
+        let now = Instant::now();
+        let plain = ModifierState::default();
+
+        for key in [
+            PhysicalKey::G,
+            PhysicalKey::H,
+            PhysicalKey::B,
+            PhysicalKey::D,
+            PhysicalKey::T,
+            PhysicalKey::N,
+        ] {
+            assert_eq!(engine.on_key_down(key, plain, now), EngineAction::Pass);
+        }
+        assert!(matches!(
+            engine.on_key_down(PhysicalKey::Space, plain, now),
+            EngineAction::Replace(_)
+        ));
+        let undo_plan = match engine.on_key_down(PhysicalKey::Backspace, plain, now) {
+            EngineAction::Undo(p) => p,
+            other => panic!("expected Undo, got {other:?}"),
+        };
+        // Nothing learned before confirmation!
+        assert!(!engine.is_session_ignored("ghbdtn"));
+        assert!(engine.undo_once_words().is_empty());
+        assert_eq!(undo_plan.undo_word.as_deref(), Some("ghbdtn"));
+
+        // Confirming applies first-Undo learning.
+        assert_eq!(
+            engine.confirm_undo_learning(undo_plan.undo_word.as_deref()),
+            UndoLearnOutcome::SessionIgnored("ghbdtn".into())
+        );
+        assert!(engine.is_session_ignored("ghbdtn"));
         assert_eq!(engine.undo_once_words(), vec!["ghbdtn".to_string()]);
     }
 }

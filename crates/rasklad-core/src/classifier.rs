@@ -725,7 +725,9 @@ fn should_switch_core(
             && (CONTRACTIONS.contains(&trimmed)
                 || models.is_cli_tech_keep(trimmed)
                 || (trimmed.chars().all(|c| c.is_ascii_alphabetic())
-                    && (trimmed.len() == 1 || models.en_word_weight(trimmed).unwrap_or(0) >= 120)))
+                    && (trimmed.len() == 1
+                        || models.en_word_weight(trimmed).unwrap_or(0) >= 120
+                        || is_protected_elongated_en(trimmed, models))))
         {
             return None;
         }
@@ -1079,6 +1081,49 @@ fn collapse_runs(s: &str, max_run: usize) -> String {
     out
 }
 
+fn has_char_run_ge_3(s: &str) -> bool {
+    let mut prev = None;
+    let mut run = 0usize;
+    for ch in s.chars() {
+        if Some(ch) == prev {
+            run += 1;
+            if run >= 3 {
+                return true;
+            }
+        } else {
+            prev = Some(ch);
+            run = 1;
+        }
+    }
+    false
+}
+
+fn ends_with_double_char(s: &str) -> bool {
+    let mut rev = s.chars().rev();
+    matches!((rev.next(), rev.next()), (Some(a), Some(b)) if a == b)
+}
+
+/// Returns true when a punctuation-stripped ASCII lowercase word is an expressive elongation
+/// of a real English word (`heyyy`, `helllllo`, `bruhhh`, `nahh`, `sooo`, `nooo`) so trailing
+/// sentence punctuation (`heyyy...`, `helllllo.`, `nahh,`) never falls through to OOV guessing.
+fn is_protected_elongated_en(word: &str, models: &LanguageModels) -> bool {
+    if word.len() < 4 || !word.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let run3 = has_char_run_ge_3(word);
+    if !run3 && !ends_with_double_char(word) {
+        return false;
+    }
+    let s1 = collapse_runs(word, 1);
+    let s2 = collapse_runs(word, 2);
+    if (s1.len() >= 3 && models.en_word_weight(&s1).unwrap_or(0) >= 120)
+        || (s2.len() >= 3 && models.en_word_weight(&s2).unwrap_or(0) >= 120)
+    {
+        return true;
+    }
+    run3 && s1.len() == 2 && models.en_word_weight(&s1).unwrap_or(0) >= 400
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_elongated_or_reduplicated_match(
     src_lower: &str,
@@ -1093,28 +1138,8 @@ fn try_elongated_or_reduplicated_match(
     models: &LanguageModels,
 ) -> ElongationOutcome {
     // 1. Expressive elongation (`привеееет`, `круууто`, `helllllo`, `pleeease`, `bruhhh`, `nahh`).
-    let has_run_ge_3 = {
-        let mut prev = None;
-        let mut run = 0usize;
-        let mut found = false;
-        for ch in dst_lower.chars() {
-            if Some(ch) == prev {
-                run += 1;
-                if run >= 3 {
-                    found = true;
-                    break;
-                }
-            } else {
-                prev = Some(ch);
-                run = 1;
-            }
-        }
-        found
-    };
-    let ends_with_double = {
-        let mut rev = dst_lower.chars().rev();
-        matches!((rev.next(), rev.next()), (Some(a), Some(b)) if a == b)
-    };
+    let has_run_ge_3 = has_char_run_ge_3(dst_lower);
+    let ends_with_double = ends_with_double_char(dst_lower);
 
     if has_run_ge_3 || ends_with_double {
         // Never convert an elongated word that is ALREADY a valid elongated word in `src_layout`
