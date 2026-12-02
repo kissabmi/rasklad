@@ -44,7 +44,8 @@ impl UeventWatcher {
         self.fd.as_raw_fd()
     }
 
-    /// Drain pending netlink messages; returns `true` if any `SUBSYSTEM=input` add/remove occurred.
+    /// Drain pending netlink messages; returns `true` if any `SUBSYSTEM=input`
+    /// add/remove/change occurred (including udev `change` events updating `ID_SEAT`).
     pub fn drain_input_change(&self) -> bool {
         let mut buf = [0u8; 4096];
         let mut changed = false;
@@ -61,13 +62,38 @@ impl UeventWatcher {
                 break;
             }
             let slice = &buf[..n as usize];
-            if slice.windows(15).any(|w| w == b"SUBSYSTEM=input")
-                && (slice.windows(10).any(|w| w == b"ACTION=add")
-                    || slice.windows(13).any(|w| w == b"ACTION=remove"))
-            {
+            if is_input_hotplug_uevent(slice) {
                 changed = true;
             }
         }
         changed
+    }
+}
+
+fn is_input_hotplug_uevent(slice: &[u8]) -> bool {
+    slice.windows(15).any(|w| w == b"SUBSYSTEM=input")
+        && (slice.windows(10).any(|w| w == b"ACTION=add")
+            || slice.windows(13).any(|w| w == b"ACTION=remove")
+            || slice.windows(13).any(|w| w == b"ACTION=change"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_input_add_remove_and_change_uevents() {
+        assert!(is_input_hotplug_uevent(
+            b"add@/devices/input0\0ACTION=add\0SUBSYSTEM=input\0"
+        ));
+        assert!(is_input_hotplug_uevent(
+            b"remove@/devices/input0\0ACTION=remove\0SUBSYSTEM=input\0"
+        ));
+        assert!(is_input_hotplug_uevent(
+            b"change@/devices/input0\0ACTION=change\0SUBSYSTEM=input\0ID_SEAT=seat1\0"
+        ));
+        assert!(!is_input_hotplug_uevent(
+            b"change@/devices/drm0\0ACTION=change\0SUBSYSTEM=drm\0"
+        ));
     }
 }

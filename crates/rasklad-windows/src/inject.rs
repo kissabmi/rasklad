@@ -35,14 +35,14 @@ impl SendBatchResult {
     }
 }
 
-pub fn send_replacement(
+pub fn build_replacement_inputs(
     backspaces: usize,
     text: &str,
     strokes: &[KeyStroke],
     use_scancodes: bool,
     trigger_vk: Option<u16>,
     toggle_capslock: bool,
-) -> SendBatchResult {
+) -> Vec<INPUT> {
     let mut inputs: Vec<INPUT> = Vec::with_capacity(backspaces * 2 + text.len() * 2 + 24);
 
     // 1. Temporarily release ALL physically held Shift/Ctrl/Alt keys (both sides!) so e.g.
@@ -113,6 +113,25 @@ pub fn send_replacement(
         }
     }
 
+    inputs
+}
+
+pub fn send_replacement(
+    backspaces: usize,
+    text: &str,
+    strokes: &[KeyStroke],
+    use_scancodes: bool,
+    trigger_vk: Option<u16>,
+    toggle_capslock: bool,
+) -> SendBatchResult {
+    let inputs = build_replacement_inputs(
+        backspaces,
+        text,
+        strokes,
+        use_scancodes,
+        trigger_vk,
+        toggle_capslock,
+    );
     send_batch(&inputs)
 }
 
