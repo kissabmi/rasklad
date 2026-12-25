@@ -392,7 +392,7 @@ LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 DevicePolicy=closed
 DeviceAllow=/dev/uinput rw
-DeviceAllow=char-input r
+DeviceAllow=char-input rw
 
 [Install]
 WantedBy=multi-user.target

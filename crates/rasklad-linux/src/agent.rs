@@ -219,12 +219,13 @@ fn run_helper_backed_loop(
 
     let mut active_app: Option<String> = None;
     let mut active_window_id: Option<String> = None;
+    let mut window_password_hint = false;
     let mut proxy_name: Option<String> = None;
     let mut helper_stream: Option<UnixStream> = None;
     let mut helper_reader = FrameReader::new();
     let mut last_reconnect = Instant::now() - Duration::from_secs(10);
     let mut last_backend_poll = Instant::now() - Duration::from_secs(1);
-    let mut last_policy_sent = (false, false, false, false, None::<u16>, false);
+    let mut last_policy_sent = DesiredHoldPolicy::default();
     let mut undo_armed = false;
     let mut pending_op: Option<PendingHelperOp> = None;
 
@@ -235,6 +236,7 @@ fn run_helper_backed_loop(
             &atspi,
             &mut active_app,
             &mut active_window_id,
+            &mut window_password_hint,
         );
     }
 
@@ -257,7 +259,7 @@ fn run_helper_backed_loop(
                     let _ = send_helper_cmd(&mut s, &AgentCommand::RequestStatus);
                     helper_stream = Some(s);
                     helper_reader = FrameReader::new();
-                    last_policy_sent = (false, false, false, false, None, false);
+                    last_policy_sent = DesiredHoldPolicy::default();
                 }
                 Err(e) => {
                     tracing::debug!(socket = helper_sock, err = %e, "waiting for rasklad-helper");
@@ -325,23 +327,18 @@ fn run_helper_backed_loop(
                             &atspi,
                             &mut active_app,
                             &mut active_window_id,
+                            &mut window_password_hint,
                         );
                         undo_armed = false;
                     }
                 }
             }
-            if atspi.is_available() {
-                let fs = atspi.current_field_state();
-                if fs == FieldState::Password {
-                    engine.set_field_state(FieldState::Password);
-                } else if fs == FieldState::EditableNormal
-                    && engine.field_state() != FieldState::Password
-                {
-                    engine.set_field_state(FieldState::EditableNormal);
-                } else if fs == FieldState::Unknown && engine.field_state() != FieldState::Password
-                {
-                    engine.set_field_state(FieldState::Unknown);
-                }
+            if window_password_hint || atspi.is_available() {
+                let next_fs = resolve_linux_field_state(
+                    window_password_hint,
+                    atspi.is_available().then(|| atspi.current_field_state()),
+                );
+                engine.set_field_state(next_fs);
             }
             update_status(
                 &status_shared,
@@ -363,14 +360,7 @@ fn run_helper_backed_loop(
         let desired_policy = compute_hold_policy(&engine, can_auto, can_hold_enter_now, undo_armed);
         if desired_policy != last_policy_sent {
             if let Some(ref mut stream) = helper_stream {
-                let cmd = AgentCommand::SetHoldPolicy {
-                    active: desired_policy.0,
-                    hold_space: desired_policy.1,
-                    hold_enter: desired_policy.2,
-                    hold_backspace_undo: desired_policy.3,
-                    manual_key_code: desired_policy.4,
-                    hold_ctrl_shift_space: desired_policy.5,
-                };
+                let cmd = desired_policy.to_command();
                 if send_helper_cmd(stream, &cmd).is_ok() {
                     last_policy_sent = desired_policy;
                 } else {
@@ -570,14 +560,7 @@ fn run_helper_backed_loop(
         let policy_after = compute_hold_policy(&engine, can_auto, can_hold_enter_after, undo_armed);
         if policy_after != last_policy_sent {
             if let Some(ref mut stream) = helper_stream {
-                let cmd = AgentCommand::SetHoldPolicy {
-                    active: policy_after.0,
-                    hold_space: policy_after.1,
-                    hold_enter: policy_after.2,
-                    hold_backspace_undo: policy_after.3,
-                    manual_key_code: policy_after.4,
-                    hold_ctrl_shift_space: policy_after.5,
-                };
+                let cmd = policy_after.to_command();
                 if send_helper_cmd(stream, &cmd).is_ok() {
                     last_policy_sent = policy_after;
                 } else if let Some(mut dead_stream) = helper_stream.take() {
@@ -876,7 +859,10 @@ fn execute_held_action(
             (
                 AgentCommand::ReleasePass {
                     hold_id,
-                    emit_trigger: true,
+                    emit_trigger: !matches!(
+                        trigger_key,
+                        PhysicalKey::LeftShift | PhysicalKey::RightShift
+                    ),
                 },
                 None,
                 false,
@@ -1020,18 +1006,45 @@ fn execute_held_action(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DesiredHoldPolicy {
+    active: bool,
+    hold_space: bool,
+    hold_enter: bool,
+    hold_backspace_undo: bool,
+    manual_key_code: Option<u16>,
+    hold_ctrl_shift_space: bool,
+    hold_ctrl_shift_z: bool,
+    hold_double_shift: bool,
+}
+
+impl DesiredHoldPolicy {
+    fn to_command(self) -> AgentCommand {
+        AgentCommand::SetHoldPolicy {
+            active: self.active,
+            hold_space: self.hold_space,
+            hold_enter: self.hold_enter,
+            hold_backspace_undo: self.hold_backspace_undo,
+            manual_key_code: self.manual_key_code,
+            hold_ctrl_shift_space: self.hold_ctrl_shift_space,
+            hold_ctrl_shift_z: self.hold_ctrl_shift_z,
+            hold_double_shift: self.hold_double_shift,
+        }
+    }
+}
+
 fn compute_hold_policy(
     engine: &Engine,
     can_auto: bool,
     can_hold_enter: bool,
     undo_armed: bool,
-) -> (bool, bool, bool, bool, Option<u16>, bool) {
+) -> DesiredHoldPolicy {
     if engine.is_paused()
         || engine.profile() == AppProfile::Disabled
         || engine.field_state() == FieldState::Password
         || (engine.config().strict_password_guard && engine.field_state() == FieldState::Unknown)
     {
-        return (false, false, false, false, None, false);
+        return DesiredHoldPolicy::default();
     }
     let cfg = engine.config();
     let hold_space = can_auto
@@ -1044,23 +1057,46 @@ fn compute_hold_policy(
         && cfg.trigger_on_enter_in_chats
         && engine.profile() == AppProfile::ChatBrowser;
     let hold_backspace_undo = cfg.undo_on_immediate_backspace && undo_armed;
-    let manual_key = match cfg.manual_hotkey.as_str() {
+    let hold_ctrl_shift_z = cfg.undo_hotkey == "ctrl_shift_z" && undo_armed;
+    let manual_key_code = match cfg.manual_hotkey.as_str() {
         "pause" => Some(119),
         _ => None,
     };
     let hold_ctrl_shift_space = cfg.manual_hotkey == "ctrl_shift_space";
-    (
-        hold_space
-            || hold_enter
-            || hold_backspace_undo
-            || manual_key.is_some()
-            || hold_ctrl_shift_space,
+    let hold_double_shift = cfg.manual_hotkey == "double_shift";
+    let active = hold_space
+        || hold_enter
+        || hold_backspace_undo
+        || hold_ctrl_shift_z
+        || manual_key_code.is_some()
+        || hold_ctrl_shift_space
+        || hold_double_shift;
+    DesiredHoldPolicy {
+        active,
         hold_space,
         hold_enter,
         hold_backspace_undo,
-        manual_key,
+        manual_key_code,
         hold_ctrl_shift_space,
-    )
+        hold_ctrl_shift_z,
+        hold_double_shift,
+    }
+}
+
+/// Resolve the effective `FieldState` from a compositor-level window password hint
+/// (e.g. GNOME Shell modal/password dialog) and the latest AT-SPI2 focus state.
+/// When `window_password_hint` is `false`, AT-SPI2 transitions out of `FieldState::Password`
+/// (`Password -> EditableNormal` or `Password -> Unknown`) take effect immediately inside the
+/// same window; when `window_password_hint` is `true`, `Password` is strictly preserved.
+fn resolve_linux_field_state(
+    window_password_hint: bool,
+    atspi_state: Option<FieldState>,
+) -> FieldState {
+    if window_password_hint {
+        FieldState::Password
+    } else {
+        atspi_state.unwrap_or(FieldState::Unknown)
+    }
 }
 
 fn apply_window_focus(
@@ -1069,19 +1105,15 @@ fn apply_window_focus(
     atspi: &AtspiMonitor,
     active_app: &mut Option<String>,
     active_window_id: &mut Option<String>,
+    window_password_hint: &mut bool,
 ) {
     *active_app = win.app_id.clone();
     *active_window_id = win.window_id.clone();
-    let field = match win.is_password_hint {
-        Some(true) => FieldState::Password,
-        _ => {
-            if atspi.is_available() {
-                atspi.current_field_state()
-            } else {
-                FieldState::Unknown
-            }
-        }
-    };
+    *window_password_hint = win.is_password_hint == Some(true);
+    let field = resolve_linux_field_state(
+        *window_password_hint,
+        atspi.is_available().then(|| atspi.current_field_state()),
+    );
     engine.set_focus(win.app_id.as_deref(), field);
 }
 
@@ -1974,6 +2006,239 @@ mod tests {
         assert_eq!(engine.layout(), Layout::Ru);
         assert_eq!(engine.total_corrections(), 1);
         assert!(pending_op.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atspi_can_exit_password_within_same_window_unless_window_hint_locks_it() {
+        let mut engine = Engine::new(RaskladConfig::default(), Layout::En, true);
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+
+        // User focuses a web password input inside Firefox (window_password_hint = false).
+        let window_password_hint = false;
+        engine.set_field_state(resolve_linux_field_state(
+            window_password_hint,
+            Some(FieldState::Password),
+        ));
+        assert_eq!(engine.field_state(), FieldState::Password);
+
+        // User tabs into a normal text input in the SAME window -> Password MUST clear!
+        engine.set_field_state(resolve_linux_field_state(
+            window_password_hint,
+            Some(FieldState::EditableNormal),
+        ));
+        assert_eq!(engine.field_state(), FieldState::EditableNormal);
+
+        // User focuses password again, then blurs into Unknown -> Password clears to Unknown.
+        engine.set_field_state(resolve_linux_field_state(
+            window_password_hint,
+            Some(FieldState::Password),
+        ));
+        engine.set_field_state(resolve_linux_field_state(
+            window_password_hint,
+            Some(FieldState::Unknown),
+        ));
+        assert_eq!(engine.field_state(), FieldState::Unknown);
+
+        // Compositor-level password hint (e.g. GNOME Shell modal) overrides AT-SPI2 EditableNormal!
+        engine.set_field_state(resolve_linux_field_state(
+            true,
+            Some(FieldState::EditableNormal),
+        ));
+        assert_eq!(engine.field_state(), FieldState::Password);
+        engine.set_field_state(resolve_linux_field_state(true, Some(FieldState::Unknown)));
+        assert_eq!(engine.field_state(), FieldState::Password);
+    }
+
+    #[test]
+    fn compute_hold_policy_enables_ctrl_shift_z_and_double_shift() {
+        let cfg = RaskladConfig {
+            manual_hotkey: "double_shift".into(),
+            ..Default::default()
+        };
+        let mut engine = Engine::new(cfg, Layout::En, true);
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+
+        let before_undo = compute_hold_policy(&engine, true, true, false);
+        assert!(before_undo.active);
+        assert!(before_undo.hold_double_shift);
+        assert!(!before_undo.hold_ctrl_shift_z);
+
+        let armed_undo = compute_hold_policy(&engine, true, true, true);
+        assert!(armed_undo.hold_ctrl_shift_z);
+        assert!(armed_undo.hold_backspace_undo);
+        assert!(armed_undo.hold_double_shift);
+
+        // Password field still disables ALL holds including ctrl_shift_z and double_shift.
+        engine.set_field_state(FieldState::Password);
+        let in_pwd = compute_hold_policy(&engine, true, true, true);
+        assert_eq!(in_pwd, DesiredHoldPolicy::default());
+    }
+
+    #[test]
+    fn ctrl_shift_z_and_double_shift_execute_cleanly_through_held_action() {
+        let dir = unique_test_dir("hotkeys-held");
+        let cfg_path = dir.join("config.toml");
+        let undo_path = RaskladConfig::undo_state_path_for(&cfg_path);
+
+        let cfg = RaskladConfig {
+            manual_hotkey: "double_shift".into(),
+            ..Default::default()
+        };
+        let mut backend = MockBackend::new(Layout::En);
+        let mut engine = Engine::new(cfg, Layout::En, true);
+        engine.set_defer_undo_learning(true);
+        engine.set_focus(Some("firefox"), FieldState::EditableNormal);
+        let mut undo_armed = false;
+
+        // 1. Auto-replace `ghbdtn` + Space -> arm Undo.
+        let (lb, act) = type_ghbdtn_and_space(&mut engine);
+        let (_, pending, _) = execute_held_action(
+            1,
+            PhysicalKey::Space,
+            lb,
+            act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        apply_replace_result(
+            pending.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        assert!(undo_armed);
+
+        // 2. Trigger Undo via Ctrl+Shift+Z (held by helper) -> emits ExecuteReplace!
+        let lb_undo = engine.layout();
+        let ctrl_shift = ModifierState {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let undo_act = engine.on_key_down(PhysicalKey::Z, ctrl_shift, Instant::now());
+        assert!(matches!(undo_act, EngineAction::Undo(_)));
+        let (cmd, pending_undo, _) = execute_held_action(
+            2,
+            PhysicalKey::Z,
+            lb_undo,
+            undo_act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        assert!(matches!(
+            cmd,
+            AgentCommand::ExecuteReplace {
+                hold_id: 2,
+                backspaces: 7,
+                ..
+            }
+        ));
+        apply_replace_result(
+            pending_undo.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        assert_eq!(engine.layout(), Layout::En);
+
+        // 3. Manual Double-Shift converts buffered word through held action!
+        let t0 = Instant::now();
+        let plain = ModifierState::default();
+        for s in encode_text_as_strokes("ghbdtn", Layout::En) {
+            assert_eq!(engine.on_key_down(s.key, plain, t0), EngineAction::Pass);
+        }
+        assert_eq!(
+            engine.on_key_down(
+                PhysicalKey::LeftShift,
+                plain,
+                t0 + Duration::from_millis(10)
+            ),
+            EngineAction::Pass
+        );
+        assert_eq!(
+            engine.on_key_up(PhysicalKey::LeftShift, t0 + Duration::from_millis(20)),
+            EngineAction::Pass
+        );
+        assert_eq!(
+            engine.on_key_down(
+                PhysicalKey::LeftShift,
+                plain,
+                t0 + Duration::from_millis(80)
+            ),
+            EngineAction::Pass
+        );
+        let lb_manual = engine.layout();
+        let manual_act = engine.on_key_up(PhysicalKey::LeftShift, t0 + Duration::from_millis(100));
+        assert!(matches!(manual_act, EngineAction::Replace(_)));
+        let (manual_cmd, pending_manual, _) = execute_held_action(
+            3,
+            PhysicalKey::LeftShift,
+            lb_manual,
+            manual_act,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        assert!(matches!(
+            manual_cmd,
+            AgentCommand::ExecuteReplace {
+                hold_id: 3,
+                backspaces: 6,
+                ..
+            }
+        ));
+        apply_replace_result(
+            pending_manual.unwrap(),
+            ReplaceOutcome::Completed,
+            false,
+            &mut engine,
+            &mut backend,
+            None,
+            &mut undo_armed,
+            &cfg_path,
+            &undo_path,
+        );
+        assert_eq!(engine.layout(), Layout::Ru);
+
+        // Double-Shift Pass releases without re-emitting Shift!
+        let (pass_cmd, _, _) = execute_held_action(
+            4,
+            PhysicalKey::LeftShift,
+            engine.layout(),
+            EngineAction::Pass,
+            &mut backend,
+            &mut engine,
+            None,
+            &Some("win-1".into()),
+            &mut undo_armed,
+        );
+        assert_eq!(
+            pass_cmd,
+            AgentCommand::ReleasePass {
+                hold_id: 4,
+                emit_trigger: false,
+            }
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -59,11 +59,20 @@ export default class RaskladBridgeExtension extends Extension {
     }
 
     _isShellPasswordFocused() {
+        // System modal dialogs (polkit, lock screen, keyring prompt) — check BEFORE focus
+        // so null/unassigned focus while a Shell modal is active stays fail-closed.
+        if (Main.modalCount > 0) return true;
         const focus = global.stage.get_key_focus();
         if (!focus) return false;
-        if (focus instanceof St.PasswordEntry) return true;
-        // System modal dialogs (polkit, lock screen, keyring prompt)
-        if (Main.modalCount > 0) return true;
+        // Clutter.Text inside St.PasswordEntry (or any masked Clutter.Text) exposes password_char.
+        const pwdChar = typeof focus.get_password_char === 'function'
+            ? focus.get_password_char()
+            : focus.password_char;
+        if (pwdChar && pwdChar !== '\0') return true;
+        // St.PasswordEntry delegates keyboard focus to its internal Clutter.Text child; walk ancestors.
+        for (let actor = focus; actor; actor = typeof actor.get_parent === 'function' ? actor.get_parent() : null) {
+            if (actor instanceof St.PasswordEntry) return true;
+        }
         return false;
     }
 

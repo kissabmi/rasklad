@@ -9,18 +9,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE,
 };
 
+pub use crate::hold_queue::QueuedWinKey;
+
 /// Unique tag placed in `KEYBDINPUT::dwExtraInfo` (paired with `LLKHF_INJECTED`) so
 /// `WH_KEYBOARD_LL` recognizes our own synthetic events without recursion.
 pub const RASKLAD_MAGIC_EXTRA_INFO: usize = 0x524B_4C44;
-
-/// Physical key event captured while a replacement is in flight (`Replaying` queue).
-#[derive(Debug, Clone, Copy)]
-pub struct QueuedWinKey {
-    pub vk: u16,
-    pub scan: u16,
-    pub extended: bool,
-    pub is_up: bool,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendBatchResult {

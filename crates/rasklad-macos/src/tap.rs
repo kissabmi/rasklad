@@ -26,6 +26,7 @@ use crate::ffi::{
     NX_DEVICE_RCTL_MASK, NX_DEVICE_RSHIFT_MASK,
 };
 use crate::inject::{QueuedMacKey, RASKLAD_MAGIC_USER_DATA};
+use crate::logic::MacDoubleShiftDetector;
 use rasklad_core::ModifierState;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::ffi::c_void;
@@ -55,6 +56,7 @@ pub const POLICY_HOLD_ENTER: u32 = 1 << 2;
 pub const POLICY_HOLD_BACKSPACE_UNDO: u32 = 1 << 3;
 pub const POLICY_HOLD_CTRL_SHIFT_SPACE: u32 = 1 << 4;
 pub const POLICY_HOLD_CTRL_SHIFT_Z: u32 = 1 << 5;
+pub const POLICY_HOLD_DOUBLE_SHIFT: u32 = 1 << 6;
 
 #[derive(Debug, Clone, Copy)]
 pub enum TapEvent {
@@ -221,6 +223,7 @@ struct TapContext {
     queue_tx: Producer<QueuedMacKey>,
     watchdog_ok: bool,
     suppress_up_kc: Option<u16>,
+    double_shift: MacDoubleShiftDetector,
     hold_started_at: Option<Instant>,
     hold_started_id: u64,
     next_hold_id: u64,
@@ -247,6 +250,7 @@ pub fn run_tap_thread(shared: Arc<TapShared>, producers: TapProducers) {
         queue_tx: producers.queue_tx,
         watchdog_ok: false,
         suppress_up_kc: None,
+        double_shift: MacDoubleShiftDetector::default(),
         hold_started_at: None,
         hold_started_id: 0,
         next_hold_id: 1,
@@ -434,6 +438,7 @@ unsafe extern "C" fn tap_callback(
         ctx.hold_started_at = None;
         ctx.hold_started_id = 0;
         ctx.suppress_up_kc = None;
+        ctx.double_shift.reset();
         ctx.last_flags = 0;
 
         let reenabled = if !ctx.shared.user_paused.load(Ordering::Acquire) && !ctx.port.is_null() {
@@ -465,6 +470,7 @@ unsafe extern "C" fn tap_callback(
         || event_type == K_CG_EVENT_RIGHT_MOUSE_DOWN
         || event_type == K_CG_EVENT_OTHER_MOUSE_DOWN
     {
+        ctx.double_shift.reset();
         ctx.shared.focus_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = ctx.event_tx.push(TapEvent::PointerClick);
         return event;
@@ -562,6 +568,70 @@ unsafe extern "C" fn tap_callback(
     let secondary_fn = (flags & K_CG_EVENT_FLAG_MASK_SECONDARY_FN) != 0;
     let bits = ctx.shared.policy_bits.load(Ordering::Acquire);
     let epoch = ctx.shared.focus_epoch.load(Ordering::Acquire);
+
+    // Track pure Shift taps for `manual_hotkey = "double_shift"` without ever delaying Shift!
+    let double_shift_fired = if event_type == K_CG_EVENT_FLAGS_CHANGED
+        && (keycode == KVK_LSHIFT || keycode == KVK_RSHIFT)
+    {
+        if is_down {
+            let other_mask = if keycode == KVK_LSHIFT {
+                NX_DEVICE_RSHIFT_MASK
+            } else {
+                NX_DEVICE_LSHIFT_MASK
+            };
+            ctx.double_shift
+                .on_key_down(keycode, mods, (flags & other_mask) != 0);
+            false
+        } else {
+            ctx.double_shift.on_key_up(keycode, now)
+        }
+    } else if is_down {
+        ctx.double_shift.reset();
+        false
+    } else {
+        false
+    };
+
+    if double_shift_fired
+        && ctx.watchdog_ok
+        && !secondary_fn
+        && (bits & POLICY_ACTIVE) != 0
+        && (bits & POLICY_HOLD_DOUBLE_SHIFT) != 0
+        && !ctx.shared.replaying_active.load(Ordering::SeqCst)
+        && ctx.shared.closing_hold_id.load(Ordering::SeqCst) == 0
+        && ctx.event_tx.slots() >= 2
+    {
+        let hold_id = ctx.next_hold_id;
+        ctx.next_hold_id = ctx.next_hold_id.wrapping_add(1).max(1);
+        ctx.hold_started_at = Some(now);
+        ctx.hold_started_id = hold_id;
+        ctx.suppress_up_kc = None;
+        ctx.shared.closing_hold_id.store(0, Ordering::Release);
+        ctx.shared.active_hold_id.store(hold_id, Ordering::Release);
+        ctx.shared.replaying_active.store(true, Ordering::Release);
+        if ctx
+            .event_tx
+            .push(TapEvent::Key {
+                keycode,
+                is_down: false,
+                is_repeat: false,
+                mods,
+                raw_flags: flags,
+                secondary_fn,
+                hold_id: Some(hold_id),
+                focus_epoch: epoch,
+                at: now,
+            })
+            .is_ok()
+        {
+            // Pass Shift release event through cleanly so Shift never sticks in macOS!
+            return event;
+        }
+        ctx.shared.active_hold_id.store(0, Ordering::Release);
+        ctx.shared.replaying_active.store(false, Ordering::Release);
+        ctx.hold_started_at = None;
+        ctx.hold_started_id = 0;
+    }
 
     // 6. O(1) trigger hold decision (requires live watchdog, no closing hold, and >= 2 free SPSC slots!).
     let should_hold = ctx.watchdog_ok

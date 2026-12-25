@@ -76,7 +76,8 @@ pub fn run_unprivileged_x11_loop(
     }
 
     let mut pressed: HashSet<u16> = HashSet::new();
-    let mut capslock = false;
+    let mut caps = X11CapsState::new(backend.read_capslock_state());
+    let mut window_password_hint = false;
     let mut active_app: Option<String> = backend.active_window().and_then(|w| w.app_id);
     let mut last_poll = Instant::now();
 
@@ -136,18 +137,24 @@ pub fn run_unprivileged_x11_loop(
                         ..
                     }) => {
                         active_app = app_id.clone();
-                        let fs = match is_password_hint {
-                            Some(true) => FieldState::Password,
-                            _ if atspi.is_available() => atspi.current_field_state(),
-                            _ => FieldState::Unknown,
+                        window_password_hint = is_password_hint == Some(true);
+                        let fs = if window_password_hint {
+                            FieldState::Password
+                        } else if atspi.is_available() {
+                            atspi.current_field_state()
+                        } else {
+                            FieldState::Unknown
                         };
                         engine.set_focus(app_id.as_deref(), fs);
                     }
                 }
             }
-            if atspi.is_available() {
+            if window_password_hint {
+                engine.set_field_state(FieldState::Password);
+            } else if atspi.is_available() {
                 engine.set_field_state(atspi.current_field_state());
             }
+            caps.sync_from_xkb(backend.read_capslock_state());
             update_shared_status(&status_shared, &engine, &backend, &active_app);
             on_tray_update(engine.is_paused(), engine.layout(), active_app.clone());
             last_poll = Instant::now();
@@ -168,17 +175,19 @@ pub fn run_unprivileged_x11_loop(
                         continue;
                     }
                     let evdev_code = (kp.detail as u16).saturating_sub(X11_KEYCODE_OFFSET);
-                    pressed.insert(evdev_code);
+                    let is_repeat = !pressed.insert(evdev_code);
                     if evdev_code == 58 {
-                        capslock = !capslock;
+                        caps.on_physical_capslock_press(is_repeat, backend.read_capslock_state());
                     }
-                    let mods = mods_from_pressed(&pressed, capslock);
+                    let mods = mods_from_pressed(&pressed, caps.is_on());
                     let key = PhysicalKey::from_evdev(evdev_code);
                     let layout_before = engine.layout();
                     let action = engine.on_key_down(key, mods, now);
                     handle_x11_action(
                         &mut backend,
                         &mut engine,
+                        &mut caps,
+                        key,
                         layout_before,
                         action,
                         &config_path,
@@ -197,6 +206,8 @@ pub fn run_unprivileged_x11_loop(
                     handle_x11_action(
                         &mut backend,
                         &mut engine,
+                        &mut caps,
+                        key,
                         layout_before,
                         action,
                         &config_path,
@@ -228,9 +239,12 @@ fn discover_xtest_device_ids(conn: &RustConnection) -> HashSet<u16> {
     ids
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_x11_action(
     backend: &mut X11Backend,
     engine: &mut Engine,
+    caps: &mut X11CapsState,
+    trigger_key: PhysicalKey,
     layout_before: Layout,
     action: EngineAction,
     config_path: &std::path::Path,
@@ -265,6 +279,8 @@ fn handle_x11_action(
                 .is_err()
             {
                 engine.rollback_unconfirmed_replacement(layout_before);
+            } else if plan.toggle_capslock {
+                caps.on_xtest_capslock_toggle(backend.read_capslock_state());
             }
         }
         EngineAction::Undo(plan) => {
@@ -277,7 +293,7 @@ fn handle_x11_action(
                 .iter()
                 .filter_map(|s| s.key.to_evdev().map(|c| (c, s.shift)))
                 .collect();
-            let bs = plan.backspaces.saturating_sub(1);
+            let bs = x11_undo_backspaces(plan.backspaces, trigger_key);
             let trig_code = plan.trigger.and_then(|k| k.to_evdev());
             if backend
                 .xtest_emit_keys(bs, &strokes, trig_code, plan.toggle_capslock)
@@ -285,6 +301,9 @@ fn handle_x11_action(
             {
                 engine.rollback_unconfirmed_undo(layout_before, false);
                 return;
+            }
+            if plan.toggle_capslock {
+                caps.on_xtest_capslock_toggle(backend.read_capslock_state());
             }
             if let Some(ref w) = plan.persist_ignore_word {
                 match engine.config().save(config_path) {
@@ -308,6 +327,57 @@ fn handle_x11_action(
                 let _ = save_undo_once_words(undo_state_path, &engine.undo_once_words());
             }
         }
+    }
+}
+
+/// In passive unprivileged X11 mode, a physical `Backspace` was already delivered to the app
+/// (deleting the trailing Space), so XTEST emits `plan.backspaces - 1`. Explicit `Ctrl+Shift+Z`
+/// Undo did NOT deliver a Backspace and must emit the full `plan.backspaces`.
+fn x11_undo_backspaces(plan_backspaces: usize, trigger_key: PhysicalKey) -> usize {
+    if trigger_key == PhysicalKey::Backspace {
+        plan_backspaces.saturating_sub(1)
+    } else {
+        plan_backspaces
+    }
+}
+
+/// Tracks CapsLock in unprivileged X11 mode using XKB `locked_mods` as source of truth,
+/// ignoring key autorepeat and staying synchronized after our own synthetic XTEST CapsLock tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct X11CapsState {
+    capslock: bool,
+}
+
+impl X11CapsState {
+    fn new(initial_xkb: Option<bool>) -> Self {
+        Self {
+            capslock: initial_xkb.unwrap_or(false),
+        }
+    }
+
+    fn is_on(self) -> bool {
+        self.capslock
+    }
+
+    fn sync_from_xkb(&mut self, xkb_state: Option<bool>) {
+        if let Some(live) = xkb_state {
+            self.capslock = live;
+        }
+    }
+
+    fn on_physical_capslock_press(&mut self, is_repeat: bool, xkb_state: Option<bool>) {
+        if is_repeat {
+            // Never flip on autorepeat; still accept authoritative XKB state if available.
+            if let Some(live) = xkb_state {
+                self.capslock = live;
+            }
+            return;
+        }
+        self.capslock = xkb_state.unwrap_or(!self.capslock);
+    }
+
+    fn on_xtest_capslock_toggle(&mut self, xkb_state: Option<bool>) {
+        self.capslock = xkb_state.unwrap_or(!self.capslock);
     }
 }
 
@@ -340,5 +410,40 @@ fn update_shared_status(
         s.can_hold_enter = false;
         s.total_corrections = engine.total_corrections();
         s.degraded_reason = caps.degraded_reason;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_undo_backspaces_subtracts_one_only_for_backspace_trigger() {
+        assert_eq!(x11_undo_backspaces(7, PhysicalKey::Backspace), 6);
+        assert_eq!(x11_undo_backspaces(7, PhysicalKey::Z), 7);
+        assert_eq!(x11_undo_backspaces(0, PhysicalKey::Backspace), 0);
+    }
+
+    #[test]
+    fn x11_capslock_tracks_initial_xkb_ignores_repeat_and_syncs_after_xtest_toggle() {
+        // Starts with CapsLock ON from XKB locked_mods.
+        let mut caps = X11CapsState::new(Some(true));
+        assert!(caps.is_on());
+
+        // Autorepeat press without XKB response must NOT flip CapsLock.
+        caps.on_physical_capslock_press(true, None);
+        assert!(caps.is_on());
+
+        // Synthetic XTEST CapsLock toggle (Inverted-CapsLock fix) updates state cleanly.
+        caps.on_xtest_capslock_toggle(Some(false));
+        assert!(!caps.is_on());
+
+        // Fallback toggle when XKB query fails still flips accurately instead of inverting forever.
+        caps.on_xtest_capslock_toggle(None);
+        assert!(caps.is_on());
+
+        // Non-repeat physical press toggles state cleanly.
+        caps.on_physical_capslock_press(false, Some(false));
+        assert!(!caps.is_on());
     }
 }

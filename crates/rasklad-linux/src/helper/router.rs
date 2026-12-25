@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub(crate) const HOLD_TIMEOUT: Duration = Duration::from_millis(250);
+pub(crate) const DOUBLE_SHIFT_WINDOW: Duration = Duration::from_millis(370);
 pub(crate) const MAX_QUEUED_EVENTS: usize = 64;
 pub(crate) const MAX_REPLACE_LEN: usize = 64;
 pub(crate) const UINPUT_PACE_THRESHOLD_EVENTS: usize = 40;
@@ -20,6 +21,7 @@ pub(crate) const KEY_BACKSPACE: u16 = 14;
 pub(crate) const KEY_ENTER: u16 = 28;
 pub(crate) const KEY_LEFTCTRL: u16 = 29;
 pub(crate) const KEY_LEFTSHIFT: u16 = 42;
+pub(crate) const KEY_Z: u16 = 44;
 pub(crate) const KEY_RIGHTSHIFT: u16 = 54;
 pub(crate) const KEY_LEFTALT: u16 = 56;
 pub(crate) const KEY_SPACE: u16 = 57;
@@ -37,6 +39,8 @@ pub(crate) struct HoldPolicy {
     pub hold_backspace_undo: bool,
     pub manual_key_code: Option<u16>,
     pub hold_ctrl_shift_space: bool,
+    pub hold_ctrl_shift_z: bool,
+    pub hold_double_shift: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +59,9 @@ pub(crate) struct ActiveHold {
     pub queued: Vec<QueuedKeyEvent>,
     /// Set to `true` if ANY pointer click occurred while this hold was active.
     pub pointer_clicked: bool,
+    /// True for key-up holds (e.g. `double_shift`) whose Shift release was already forwarded to
+    /// uinput: `ReleasePass` / timeout / disconnect must NEVER synthesize a phantom key-down.
+    pub suppress_trigger_emit: bool,
 }
 
 pub(crate) trait RouterIo {
@@ -90,6 +97,8 @@ pub(crate) struct InputRouter {
     next_hold_id: u64,
     uinput_burst_events: usize,
     pub panic_bypass: bool,
+    shift_tap_armed: Option<u16>,
+    last_shift_tap: Option<(u16, Instant)>,
 }
 
 impl InputRouter {
@@ -103,6 +112,8 @@ impl InputRouter {
             next_hold_id: 1,
             uinput_burst_events: 0,
             panic_bypass: false,
+            shift_tap_armed: None,
+            last_shift_tap: None,
         }
     }
 
@@ -144,6 +155,8 @@ impl InputRouter {
         kernel_pressed: HashSet<u16>,
         io: &mut impl RouterIo,
     ) {
+        self.shift_tap_armed = None;
+        self.last_shift_tap = None;
         self.abort_hold_passthrough(io, false, true);
         if let Some(pressed) = self.kb_pressed.get_mut(&kb_id) {
             *pressed = kernel_pressed;
@@ -180,6 +193,8 @@ impl InputRouter {
     /// Record a pointer click observed by the main loop: remember it for the full lifetime of any
     /// active hold and forward `HelperEvent::PointerClick` to the agent.
     pub fn on_pointer_click(&mut self, io: &mut impl RouterIo) {
+        self.shift_tap_armed = None;
+        self.last_shift_tap = None;
         if let Some(ref mut hold) = self.active_hold {
             hold.pointer_clicked = true;
         }
@@ -189,12 +204,17 @@ impl InputRouter {
     /// Safely flush an in-flight hold when the agent disconnects: NEVER emit a held or queued
     /// `KEY_ENTER`, Ctrl-chord hotkey, or post-click trigger!
     pub fn on_client_disconnect(&mut self, io: &mut impl RouterIo) {
+        self.shift_tap_armed = None;
+        self.last_shift_tap = None;
         let emit_trigger = self.active_hold.as_ref().is_some_and(|h| {
             let is_ctrl_chord = h
                 .mods_at_start
                 .iter()
                 .any(|&c| c == KEY_LEFTCTRL || c == KEY_RIGHTCTRL);
-            h.trigger_code != KEY_ENTER && !is_ctrl_chord && !h.pointer_clicked
+            !h.suppress_trigger_emit
+                && h.trigger_code != KEY_ENTER
+                && !is_ctrl_chord
+                && !h.pointer_clicked
         });
         self.abort_hold_passthrough(io, emit_trigger, true);
         self.policy = HoldPolicy::default();
@@ -207,8 +227,10 @@ impl InputRouter {
                     .mods_at_start
                     .iter()
                     .any(|&c| c == KEY_LEFTCTRL || c == KEY_RIGHTCTRL);
-                let emit_trigger =
-                    hold.trigger_code != KEY_ENTER && !is_ctrl_chord && !hold.pointer_clicked;
+                let emit_trigger = !hold.suppress_trigger_emit
+                    && hold.trigger_code != KEY_ENTER
+                    && !is_ctrl_chord
+                    && !hold.pointer_clicked;
                 let force_drop_enter = hold.trigger_code == KEY_ENTER || hold.pointer_clicked;
                 Some((
                     hold.hold_id,
@@ -242,14 +264,17 @@ impl InputRouter {
         self.uinput_burst_events = 0;
         let (ab_nb, clk_nb) = io.check_abort_nonblocking();
         let drop_enter = !emit_trigger || force_drop_enter || hold.pointer_clicked || ab_nb;
-        let really_emit = emit_trigger && !(drop_enter && hold.trigger_code == KEY_ENTER);
+        let really_emit = emit_trigger
+            && !hold.suppress_trigger_emit
+            && !(drop_enter && hold.trigger_code == KEY_ENTER);
 
         let (_, q_clk, deferred) = if really_emit {
             self.emit_key(io, hold.trigger_code, 1);
             self.emit_syn(io);
             self.replay_queued_events(io, &hold.queued, None, drop_enter)
         } else {
-            self.replay_queued_events(io, &hold.queued, Some(hold.trigger_code), true)
+            let skip_up = (!hold.suppress_trigger_emit).then_some(hold.trigger_code);
+            self.replay_queued_events(io, &hold.queued, skip_up, true)
         };
         for ev in deferred {
             if !io.should_capture() {
@@ -282,6 +307,8 @@ impl InputRouter {
             tracing::warn!("hardware emergency chord pressed -> releasing all keyboard grabs");
             self.panic_bypass = true;
             self.active_hold = None;
+            self.shift_tap_armed = None;
+            self.last_shift_tap = None;
             self.release_all_virtual_keys(io);
             io.send_event(&HelperEvent::PanicReleased);
             return true;
@@ -298,8 +325,10 @@ impl InputRouter {
                 .mods_at_start
                 .iter()
                 .any(|&c| c == KEY_LEFTCTRL || c == KEY_RIGHTCTRL);
-            let emit_trig =
-                hold.trigger_code != KEY_ENTER && !is_ctrl_chord && !hold.pointer_clicked;
+            let emit_trig = !hold.suppress_trigger_emit
+                && hold.trigger_code != KEY_ENTER
+                && !is_ctrl_chord
+                && !hold.pointer_clicked;
             let force_drop_enter = hold.trigger_code == KEY_ENTER || hold.pointer_clicked;
             Some((emit_trig, force_drop_enter))
         } else {
@@ -323,15 +352,41 @@ impl InputRouter {
 
         let (shift, ctrl, alt, meta) = self.current_mods();
 
+        // Track pure Shift taps for `hold_double_shift` without ever delaying Shift itself.
+        if value == 1 {
+            if matches!(code, KEY_LEFTSHIFT | KEY_RIGHTSHIFT) && !ctrl && !alt && !meta {
+                let other = if code == KEY_LEFTSHIFT {
+                    KEY_RIGHTSHIFT
+                } else {
+                    KEY_LEFTSHIFT
+                };
+                if !self.is_phys_pressed(other) {
+                    self.shift_tap_armed = Some(code);
+                } else {
+                    self.shift_tap_armed = None;
+                    self.last_shift_tap = None;
+                }
+            } else {
+                self.shift_tap_armed = None;
+                self.last_shift_tap = None;
+            }
+        } else if value == 2 {
+            self.shift_tap_armed = None;
+            self.last_shift_tap = None;
+        }
+
         let ctrl_shift_space = code == KEY_SPACE
             && self.policy.hold_ctrl_shift_space
             && ctrl
             && shift
             && !alt
             && !meta;
+        let ctrl_shift_z =
+            code == KEY_Z && self.policy.hold_ctrl_shift_z && ctrl && shift && !alt && !meta;
         let should_hold = value == 1
             && self.policy.active
             && (ctrl_shift_space
+                || ctrl_shift_z
                 || (!ctrl
                     && !alt
                     && !meta
@@ -351,6 +406,7 @@ impl InputRouter {
                 mods_at_start,
                 queued: Vec::with_capacity(8),
                 pointer_clicked: false,
+                suppress_trigger_emit: false,
             });
             io.send_event(&HelperEvent::KeyEvent {
                 code,
@@ -376,10 +432,49 @@ impl InputRouter {
             self.emit_syn(io);
         }
 
+        // After forwarding Shift key-up cleanly to uinput, open a single-use hold if a physical
+        // double-Shift tap just completed under `hold_double_shift`.
+        let mut key_up_hold_id = None;
+        if value == 0
+            && matches!(code, KEY_LEFTSHIFT | KEY_RIGHTSHIFT)
+            && self.shift_tap_armed == Some(code)
+        {
+            self.shift_tap_armed = None;
+            let now = io.now();
+            if self.policy.active && self.policy.hold_double_shift {
+                if let Some((prev_code, prev_time)) = self.last_shift_tap {
+                    if prev_code == code
+                        && now.saturating_duration_since(prev_time) <= DOUBLE_SHIFT_WINDOW
+                    {
+                        self.last_shift_tap = None;
+                        let hold_id = self.next_hold_id;
+                        self.next_hold_id = self.next_hold_id.wrapping_add(1).max(1);
+                        let mods_at_start = self.snapshot_held_modifier_codes();
+                        self.active_hold = Some(ActiveHold {
+                            hold_id,
+                            trigger_code: code,
+                            started_at: now,
+                            mods_at_start,
+                            queued: Vec::with_capacity(8),
+                            pointer_clicked: false,
+                            suppress_trigger_emit: true,
+                        });
+                        key_up_hold_id = Some(hold_id);
+                    } else {
+                        self.last_shift_tap = Some((code, now));
+                    }
+                } else {
+                    self.last_shift_tap = Some((code, now));
+                }
+            } else {
+                self.last_shift_tap = None;
+            }
+        }
+
         io.send_event(&HelperEvent::KeyEvent {
             code,
             value,
-            hold_id: None,
+            hold_id: key_up_hold_id,
             shift,
             ctrl,
             alt,
@@ -419,6 +514,8 @@ impl InputRouter {
                 hold_backspace_undo,
                 manual_key_code,
                 hold_ctrl_shift_space,
+                hold_ctrl_shift_z,
+                hold_double_shift,
             } => {
                 self.policy = HoldPolicy {
                     active,
@@ -427,6 +524,8 @@ impl InputRouter {
                     hold_backspace_undo,
                     manual_key_code,
                     hold_ctrl_shift_space,
+                    hold_ctrl_shift_z,
+                    hold_double_shift,
                 };
             }
             AgentCommand::ReleasePass {
@@ -444,20 +543,17 @@ impl InputRouter {
                     // emitting any delayed Enter or queued Enter!
                     let (ab_nb, clk_nb) = io.check_abort_nonblocking();
                     let drop_enter = hold.pointer_clicked || ab_nb;
-                    let really_emit =
-                        emit_trigger && !(drop_enter && hold.trigger_code == KEY_ENTER);
+                    let really_emit = emit_trigger
+                        && !hold.suppress_trigger_emit
+                        && !(drop_enter && hold.trigger_code == KEY_ENTER);
 
                     let (_, q_clk, deferred) = if really_emit {
                         self.emit_key(io, hold.trigger_code, 1);
                         self.emit_syn(io);
                         self.replay_queued_events(io, &hold.queued, None, drop_enter)
                     } else {
-                        self.replay_queued_events(
-                            io,
-                            &hold.queued,
-                            Some(hold.trigger_code),
-                            drop_enter,
-                        )
+                        let skip_up = (!hold.suppress_trigger_emit).then_some(hold.trigger_code);
+                        self.replay_queued_events(io, &hold.queued, skip_up, drop_enter)
                     };
                     for ev in deferred {
                         if !io.should_capture() {
@@ -479,8 +575,9 @@ impl InputRouter {
                     let hold = self.active_hold.take().unwrap();
                     self.uinput_burst_events = 0;
                     // NEVER emit dropped Enter into a new window; drop any queued Enter presses too!
+                    let skip_up = (!hold.suppress_trigger_emit).then_some(hold.trigger_code);
                     let (_, q_clk, deferred) =
-                        self.replay_queued_events(io, &hold.queued, Some(hold.trigger_code), true);
+                        self.replay_queued_events(io, &hold.queued, skip_up, true);
                     for ev in deferred {
                         if !io.should_capture() {
                             break;
@@ -577,8 +674,9 @@ impl InputRouter {
         let (ab_pre, clk_pre) = io.check_abort_nonblocking();
         saw_new_click |= clk_pre;
         if hold.pointer_clicked || ab_pre {
+            let skip_up = (!hold.suppress_trigger_emit).then_some(hold.trigger_code);
             let (q_ab, q_clk, deferred_events) =
-                self.replay_queued_events(io, &hold.queued, Some(hold.trigger_code), true);
+                self.replay_queued_events(io, &hold.queued, skip_up, true);
             saw_new_click |= q_clk;
             return ReplaceExecReport {
                 outcome: ReplaceOutcome::AbortedBeforeOutput,
@@ -735,8 +833,9 @@ impl InputRouter {
 
         // 7. Replay queued events in exact order (paced by raw event count, aborting queued Enter
         // presses if a click/session-change/stop arrives before or during tail replay!).
+        let skip_up = (!hold.suppress_trigger_emit).then_some(hold.trigger_code);
         let (q_aborted, q_clicked, deferred_events) =
-            self.replay_queued_events(io, &hold.queued, Some(hold.trigger_code), tail_drop_enter);
+            self.replay_queued_events(io, &hold.queued, skip_up, tail_drop_enter);
         saw_new_click |= q_clicked;
 
         ReplaceExecReport {
@@ -1035,6 +1134,8 @@ mod tests {
                 hold_backspace_undo: true,
                 manual_key_code: None,
                 hold_ctrl_shift_space: false,
+                hold_ctrl_shift_z: false,
+                hold_double_shift: false,
             },
             &mut io,
         );
@@ -1486,5 +1587,151 @@ mod tests {
                 HelperEvent::PointerClick,
             ]
         );
+    }
+
+    #[test]
+    fn hold_ctrl_shift_z_suppresses_z_and_executes_undo_cleanly() {
+        let mut router = InputRouter::new();
+        let mut io = MockIo::new();
+        router.register_keyboard(1);
+        router.handle_agent_command(
+            AgentCommand::SetHoldPolicy {
+                active: true,
+                hold_space: true,
+                hold_enter: false,
+                hold_backspace_undo: true,
+                manual_key_code: None,
+                hold_ctrl_shift_space: false,
+                hold_ctrl_shift_z: true,
+                hold_double_shift: false,
+            },
+            &mut io,
+        );
+
+        router.handle_physical_key(1, KEY_LEFTCTRL, 1, &mut io);
+        router.handle_physical_key(1, KEY_LEFTSHIFT, 1, &mut io);
+        io.emitted.clear();
+        io.sent_events.clear();
+
+        router.handle_physical_key(1, KEY_Z, 1, &mut io);
+        assert!(router.has_active_hold());
+        assert!(
+            io.emitted_keys().is_empty(),
+            "Ctrl+Shift+Z must be held instead of leaking Redo into the application"
+        );
+        assert!(matches!(
+            io.sent_events.as_slice(),
+            [HelperEvent::KeyEvent {
+                code: KEY_Z,
+                value: 1,
+                hold_id: Some(1),
+                ctrl: true,
+                shift: true,
+                ..
+            }]
+        ));
+
+        // Agent executes Undo replacement; router releases Ctrl+Shift, emits Backspaces + replay,
+        // then restores Ctrl+Shift cleanly.
+        io.sent_events.clear();
+        router.handle_agent_command(
+            AgentCommand::ExecuteReplace {
+                hold_id: 1,
+                backspaces: 2,
+                replay: vec![ReplayStroke {
+                    evdev_code: KEY_G,
+                    shift: false,
+                }],
+                trigger_code: Some(KEY_SPACE),
+                toggle_capslock: true,
+            },
+            &mut io,
+        );
+
+        let keys = io.emitted_keys();
+        assert_eq!(keys[0], (KEY_LEFTCTRL, 0));
+        assert_eq!(keys[1], (KEY_LEFTSHIFT, 0));
+        assert!(keys.contains(&(KEY_CAPSLOCK, 1)));
+        assert!(keys.contains(&(KEY_CAPSLOCK, 0)));
+        assert!(router.capslock_led);
+        assert_eq!(
+            io.sent_events,
+            vec![HelperEvent::ReplaceResult {
+                hold_id: 1,
+                applied: true,
+                outcome: Some(ReplaceOutcome::Completed),
+                queue_aborted: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn hold_double_shift_opens_hold_on_second_shift_up_without_sticking_or_spurious_down() {
+        let mut router = InputRouter::new();
+        let mut io = MockIo::new();
+        router.register_keyboard(1);
+        router.handle_agent_command(
+            AgentCommand::SetHoldPolicy {
+                active: true,
+                hold_space: true,
+                hold_enter: false,
+                hold_backspace_undo: false,
+                manual_key_code: None,
+                hold_ctrl_shift_space: false,
+                hold_ctrl_shift_z: false,
+                hold_double_shift: true,
+            },
+            &mut io,
+        );
+
+        // Shift -> letter -> Shift MUST NOT arm double-shift.
+        router.handle_physical_key(1, KEY_LEFTSHIFT, 1, &mut io);
+        router.handle_physical_key(1, KEY_A, 1, &mut io);
+        router.handle_physical_key(1, KEY_A, 0, &mut io);
+        router.handle_physical_key(1, KEY_LEFTSHIFT, 0, &mut io);
+        assert!(!router.has_active_hold());
+
+        // First pure Shift tap.
+        io.now += Duration::from_millis(50);
+        router.handle_physical_key(1, KEY_LEFTSHIFT, 1, &mut io);
+        router.handle_physical_key(1, KEY_LEFTSHIFT, 0, &mut io);
+        assert!(!router.has_active_hold());
+        assert!(router.virt_pressed.is_empty());
+
+        // Second pure Shift tap within window -> Shift release forwarded immediately AND hold opens!
+        io.now += Duration::from_millis(120);
+        io.sent_events.clear();
+        router.handle_physical_key(1, KEY_LEFTSHIFT, 1, &mut io);
+        io.emitted.clear();
+        io.sent_events.clear();
+        router.handle_physical_key(1, KEY_LEFTSHIFT, 0, &mut io);
+
+        assert_eq!(io.emitted_keys(), vec![(KEY_LEFTSHIFT, 0)]);
+        assert!(router.virt_pressed.is_empty());
+        assert!(router.has_active_hold());
+        assert!(matches!(
+            io.sent_events.as_slice(),
+            [HelperEvent::KeyEvent {
+                code: KEY_LEFTSHIFT,
+                value: 0,
+                hold_id: Some(1),
+                ..
+            }]
+        ));
+
+        // ReleasePass on a double-shift hold MUST NOT emit a phantom Shift key-down!
+        io.emitted.clear();
+        router.handle_agent_command(
+            AgentCommand::ReleasePass {
+                hold_id: 1,
+                emit_trigger: true,
+            },
+            &mut io,
+        );
+        assert!(
+            io.emitted_keys().is_empty(),
+            "double-shift ReleasePass must not re-press Shift"
+        );
+        assert!(!router.has_active_hold());
     }
 }
