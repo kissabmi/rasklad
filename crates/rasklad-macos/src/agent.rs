@@ -24,11 +24,14 @@ use crate::layout::{
     classify_tis_id, current_input_source_main, list_supported_sources_main, select_layout_main,
     ActiveLayoutSource,
 };
+use crate::logic::{
+    prepare_macos_replace_injection, prepare_macos_undo_injection, KVK_LSHIFT_CODE, KVK_RSHIFT_CODE,
+};
 use crate::selection::convert_selected_text;
 use crate::tap::{
     create_tap_channels, mods_from_cg_flags, run_tap_thread, TapConsumers, TapEvent, TapShared,
     POLICY_ACTIVE, POLICY_HOLD_BACKSPACE_UNDO, POLICY_HOLD_CTRL_SHIFT_SPACE,
-    POLICY_HOLD_CTRL_SHIFT_Z, POLICY_HOLD_SPACE,
+    POLICY_HOLD_CTRL_SHIFT_Z, POLICY_HOLD_DOUBLE_SHIFT, POLICY_HOLD_SPACE,
 };
 use crate::tray::{query_frontmost_app_main, run_main_app_loop, update_menu_bar, MainThreadBroker};
 use rasklad_core::{
@@ -728,8 +731,11 @@ fn handle_held_action(
                     == Some(exp_id)
             });
 
-            if !plan.toggle_capslock
-                && tis_matches_before
+            // Hardware CapsLock toggle is intentionally skipped on macOS (`send_replacement` emits
+            // exact Unicode text with flags=0), so Inverted-CapsLock fixes (`plan.toggle_capslock`)
+            // still apply cleanly instead of cancelling the whole replacement.
+            let mac_inject = prepare_macos_replace_injection(&plan);
+            if tis_matches_before
                 && verify_target_live(true).is_some()
                 && wait_for_modifiers_clear(
                     &tap_shared.live_flags,
@@ -764,9 +770,9 @@ fn handle_held_action(
                             && !is_secure_input_enabled()
                             && hold_still_active()
                         {
-                            let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
+                            let trig_kc = mac_inject.trigger.and_then(trigger_to_macos_keycode);
                             applied =
-                                send_replacement(plan.backspaces, &plan.replacement_text, trig_kc);
+                                send_replacement(mac_inject.backspaces, mac_inject.text, trig_kc);
                         }
                     }
                 }
@@ -829,8 +835,9 @@ fn handle_held_action(
                     == Some(exp_id)
             });
 
-            if !plan.toggle_capslock
-                && tis_matches_before
+            // Hardware CapsLock toggle is skipped on macOS; Undo still restores text and layout.
+            let mac_undo = prepare_macos_undo_injection(&plan);
+            if tis_matches_before
                 && verify_target_live(true).is_some()
                 && wait_for_modifiers_clear(
                     &tap_shared.live_flags,
@@ -859,9 +866,8 @@ fn handle_held_action(
                             && !is_secure_input_enabled()
                             && hold_still_active()
                         {
-                            let trig_kc = plan.trigger.and_then(trigger_to_macos_keycode);
-                            applied =
-                                send_replacement(plan.backspaces, &plan.restore_text, trig_kc);
+                            let trig_kc = mac_undo.trigger.and_then(trigger_to_macos_keycode);
+                            applied = send_replacement(mac_undo.backspaces, mac_undo.text, trig_kc);
                             if applied {
                                 if let Some(ref w) = plan.persist_ignore_word {
                                     match engine.config().save(config_path) {
@@ -1064,7 +1070,8 @@ fn close_hold_passthrough(
         && tap_shared.focus_epoch.load(Ordering::Acquire) == hold_epoch;
     let can_emit = same_target && hold_still_active && !is_secure_input_enabled();
     let drop_enter = force_drop_enter || !can_emit || trigger_kc == KVK_RETURN;
-    if can_emit && !(force_drop_enter && trigger_kc == KVK_RETURN) {
+    let is_shift_keyup_hold = trigger_kc == KVK_LSHIFT_CODE || trigger_kc == KVK_RSHIFT_CODE;
+    if can_emit && !is_shift_keyup_hold && !(force_drop_enter && trigger_kc == KVK_RETURN) {
         let _ = send_passthrough_key(trigger_kc, trigger_flags);
     } else if !can_emit {
         engine.clear_all_buffers();
@@ -1232,8 +1239,10 @@ fn compute_policy_bits(
     if cfg.undo_hotkey == "ctrl_shift_z" && undo_armed {
         bits |= POLICY_HOLD_CTRL_SHIFT_Z;
     }
-    if cfg.manual_hotkey == "ctrl_shift_space" {
-        bits |= POLICY_HOLD_CTRL_SHIFT_SPACE;
+    match cfg.manual_hotkey.as_str() {
+        "ctrl_shift_space" => bits |= POLICY_HOLD_CTRL_SHIFT_SPACE,
+        "double_shift" => bits |= POLICY_HOLD_DOUBLE_SHIFT,
+        _ => {}
     }
     if bits != 0 {
         bits |= POLICY_ACTIVE;

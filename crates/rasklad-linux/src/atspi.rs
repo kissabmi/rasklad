@@ -81,8 +81,15 @@ impl AtspiMonitor {
     }
 
     pub fn mark_unknown(&self) {
-        self.state
-            .store(encode_state(FieldState::Unknown), Ordering::Release);
+        // Downgrade EditableNormal -> Unknown on pointer clicks (preserving strict_password_guard),
+        // but NEVER downgrade an active Password state on click (e.g. caret click inside the same
+        // password field where AT-SPI2 emits no new focus signal).
+        let _ = self.state.compare_exchange(
+            encode_state(FieldState::EditableNormal),
+            encode_state(FieldState::Unknown),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -117,6 +124,7 @@ fn run_atspi_loop(addr: &str, shared: &Arc<AtomicU8>) -> Result<(), String> {
         .build();
 
     let iter = MessageIterator::for_match_rule(rule, &conn, None).map_err(|e| e.to_string())?;
+    let mut tracker = AtspiFocusTracker::default();
     for msg in iter.flatten() {
         let header = msg.header();
         let Some(sender) = header.sender() else {
@@ -131,15 +139,44 @@ fn run_atspi_loop(addr: &str, shared: &Arc<AtomicU8>) -> Result<(), String> {
         let Ok((detail, detail1, _detail2, _any_data, _props)) = parsed else {
             continue;
         };
-        if detail != "focused" || detail1 != 1 {
+        if detail != "focused" {
             continue;
         }
-        let next = query_accessible_role(&conn, sender.as_str(), path.as_str())
-            .map(role_to_field_state)
-            .unwrap_or(FieldState::Unknown);
-        shared.store(encode_state(next), Ordering::Release);
+        let sender_str = sender.as_str();
+        let path_str = path.as_str();
+        if detail1 == 1 {
+            let next = query_accessible_role(&conn, sender_str, path_str)
+                .map(role_to_field_state)
+                .unwrap_or(FieldState::Unknown);
+            tracker.on_focus_in(sender_str, path_str, next, shared);
+        } else if detail1 == 0 {
+            tracker.on_focus_out(sender_str, path_str, shared);
+        }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct AtspiFocusTracker {
+    last_focused: Option<(String, String)>,
+}
+
+impl AtspiFocusTracker {
+    fn on_focus_in(&mut self, sender: &str, path: &str, state: FieldState, shared: &AtomicU8) {
+        self.last_focused = Some((sender.to_string(), path.to_string()));
+        shared.store(encode_state(state), Ordering::Release);
+    }
+
+    fn on_focus_out(&mut self, sender: &str, path: &str, shared: &AtomicU8) {
+        if self
+            .last_focused
+            .as_ref()
+            .is_some_and(|(s, p)| s == sender && p == path)
+        {
+            self.last_focused = None;
+            shared.store(encode_state(FieldState::Unknown), Ordering::Release);
+        }
+    }
 }
 
 fn query_accessible_role(conn: &Connection, dest: &str, path: &str) -> Option<u32> {
@@ -158,5 +195,63 @@ fn role_to_field_state(role: u32) -> FieldState {
         | ATSPI_ROLE_PARAGRAPH => FieldState::EditableNormal,
         ATSPI_ROLE_TERMINAL => FieldState::Unknown,
         _ => FieldState::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_click_downgrades_editable_normal_but_preserves_password() {
+        let state = Arc::new(AtomicU8::new(encode_state(FieldState::EditableNormal)));
+        let monitor = AtspiMonitor {
+            state: Arc::clone(&state),
+            available: true,
+        };
+        monitor.mark_unknown();
+        assert_eq!(monitor.current_field_state(), FieldState::Unknown);
+
+        state.store(encode_state(FieldState::Password), Ordering::Release);
+        monitor.mark_unknown();
+        assert_eq!(
+            monitor.current_field_state(),
+            FieldState::Password,
+            "pointer click inside a password field must not clear Password protection"
+        );
+    }
+
+    #[test]
+    fn focus_out_clears_matching_password_node_and_ignores_stale_blur() {
+        let shared = AtomicU8::new(encode_state(FieldState::Unknown));
+        let mut tracker = AtspiFocusTracker::default();
+
+        tracker.on_focus_in(":1.10", "/obj/pwd", FieldState::Password, &shared);
+        assert_eq!(
+            decode_state(shared.load(Ordering::Acquire)),
+            FieldState::Password
+        );
+
+        // Moving focus to a normal text box clears Password -> EditableNormal.
+        tracker.on_focus_in(":1.10", "/obj/text", FieldState::EditableNormal, &shared);
+        assert_eq!(
+            decode_state(shared.load(Ordering::Acquire)),
+            FieldState::EditableNormal
+        );
+
+        // Late/out-of-order focus-out from the old password node MUST NOT clobber EditableNormal.
+        tracker.on_focus_out(":1.10", "/obj/pwd", &shared);
+        assert_eq!(
+            decode_state(shared.load(Ordering::Acquire)),
+            FieldState::EditableNormal
+        );
+
+        // Focus back into password, then blur from the same password node -> Unknown.
+        tracker.on_focus_in(":1.10", "/obj/pwd", FieldState::Password, &shared);
+        tracker.on_focus_out(":1.10", "/obj/pwd", &shared);
+        assert_eq!(
+            decode_state(shared.load(Ordering::Acquire)),
+            FieldState::Unknown
+        );
     }
 }

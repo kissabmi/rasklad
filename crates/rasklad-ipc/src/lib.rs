@@ -146,6 +146,10 @@ pub enum AgentCommand {
         manual_key_code: Option<u16>,
         #[serde(default)]
         hold_ctrl_shift_space: bool,
+        #[serde(default)]
+        hold_ctrl_shift_z: bool,
+        #[serde(default)]
+        hold_double_shift: bool,
     },
     /// Release a currently held trigger (`hold_id`), optionally emitting it plus queued keys.
     ReleasePass { hold_id: u64, emit_trigger: bool },
@@ -418,5 +422,24 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+
+        // Legacy SetHoldPolicy without hold_ctrl_shift_z / hold_double_shift still decodes cleanly.
+        let legacy_policy: AgentCommand = serde_json::from_str(
+            r#"{"type":"set_hold_policy","active":true,"hold_space":true,"hold_enter":false,"hold_backspace_undo":true,"manual_key_code":null,"hold_ctrl_shift_space":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_policy,
+            AgentCommand::SetHoldPolicy {
+                active: true,
+                hold_space: true,
+                hold_enter: false,
+                hold_backspace_undo: true,
+                manual_key_code: None,
+                hold_ctrl_shift_space: false,
+                hold_ctrl_shift_z: false,
+                hold_double_shift: false,
+            }
+        );
     }
 }

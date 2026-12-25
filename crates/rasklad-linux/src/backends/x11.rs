@@ -103,6 +103,17 @@ impl X11Backend {
         Some(u8::from(reply.group))
     }
 
+    /// Read live CapsLock (`ModMask::LOCK`) state from XKB `locked_mods`.
+    pub fn read_capslock_state(&self) -> Option<bool> {
+        let reply = self
+            .conn
+            .xkb_get_state(ID::USE_CORE_KBD.into())
+            .ok()?
+            .reply()
+            .ok()?;
+        Some(reply.locked_mods.contains(ModMask::LOCK))
+    }
+
     /// Inject a sequence of X11 keycodes (evdev + 8) via XTEST for unprivileged X11 mode.
     pub fn xtest_emit_keys(
         &self,

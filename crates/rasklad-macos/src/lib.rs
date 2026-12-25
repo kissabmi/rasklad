@@ -1,3 +1,5 @@
+pub mod logic;
+
 #[cfg(target_os = "macos")]
 pub mod agent;
 #[cfg(target_os = "macos")]

@@ -7,8 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "macOS platform backend for rasklad: 0-ms lock-free CGEventTap, Carbon TIS layout switching (Russian PC & Apple Russian), AX/SecureInput password guard, and native NSStatusBar menu"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[dependencies]
 rasklad-core = { path = "../rasklad-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 rasklad-ipc = { path = "../rasklad-ipc" }
 serde.workspace = true
 serde_json.workspace = true

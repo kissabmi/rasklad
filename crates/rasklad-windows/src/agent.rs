@@ -11,8 +11,8 @@ use crate::focus::{current_process_integrity_rid, query_focus, FocusSnapshot, Ui
 use crate::hook::{
     init_hook_bridge, post_quit_to_thread, run_hook_message_loop, HookBridge, HookEvent,
     POLICY_ACTIVE, POLICY_HOLD_BACKSPACE_UNDO, POLICY_HOLD_CTRL_SHIFT_SPACE,
-    POLICY_HOLD_CTRL_SHIFT_Z, POLICY_HOLD_ENTER, POLICY_HOLD_PAUSE, POLICY_HOLD_SPACE,
-    POLICY_UIPI_BLOCKED,
+    POLICY_HOLD_CTRL_SHIFT_Z, POLICY_HOLD_DOUBLE_SHIFT, POLICY_HOLD_ENTER, POLICY_HOLD_PAUSE,
+    POLICY_HOLD_SPACE, POLICY_UIPI_BLOCKED,
 };
 use crate::inject::{build_replacement_inputs, send_batch, send_queued_keys, trigger_to_vk};
 use crate::layout::{current_layout_for_thread, find_installed_hkls, switch_window_layout};
@@ -20,7 +20,7 @@ use crate::selection::convert_selected_text;
 use crate::tray::WinTrayHandle;
 use rasklad_core::{
     load_undo_once_words, save_undo_once_words, AppProfile, Engine, EngineAction, FieldState,
-    LanguageModels, Layout, ModifierState, PhysicalKey, RaskladConfig,
+    LanguageModels, Layout, PhysicalKey, RaskladConfig,
 };
 use rasklad_ipc::{AgentStatus, ControlRequest};
 use std::path::Path;
@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_RETURN, VK_RSHIFT, VK_SPACE};
 
 pub struct WinAgentOptions {
     pub no_tray: bool,
@@ -334,10 +334,15 @@ fn handle_held_event(
         EngineAction::Pass => {
             *undo_armed = false;
             let still_same = check_target_still_valid(false).is_some();
-            // Never emit delayed Enter into a newly focused window, and never emit a stale
-            // trigger if the hold already expired on the hook watchdog!
+            // Never emit delayed Enter into a newly focused window, never re-emit Shift from a
+            // key-up double-Shift hold (already passed through), and never emit a stale trigger
+            // if the hold already expired on the hook watchdog!
+            let is_shift_keyup_hold = trigger_vk == VK_LSHIFT.0 || trigger_vk == VK_RSHIFT.0;
             let drop_enter = !still_same && trigger_vk == VK_RETURN.0;
-            if (still_same || !drop_enter) && bridge.try_claim_for_replay(hold_id) {
+            if !is_shift_keyup_hold
+                && (still_same || !drop_enter)
+                && bridge.try_claim_for_replay(hold_id)
+            {
                 let inputs = build_replacement_inputs(0, "", &[], false, Some(trigger_vk), false);
                 if bridge.is_replaying_hold(hold_id) {
                     let _ = send_batch(&inputs);
@@ -512,23 +517,13 @@ fn handle_held_event(
 }
 
 /// Keep `replaying_active` asserted UNTIL every queued user key has been replayed via `SendInput`
-/// AND fed back into `Engine`, closing the queue and verifying emptiness atomically under the
+/// AND fed back into `Engine` with its captured `ModifierState` (rolling back any unheld
+/// `Replace`/`Undo` actions), closing the queue and verifying emptiness atomically under the
 /// same mutex (`drain_or_finish`)!
 fn drain_and_feed_queued(bridge: &HookBridge, engine: &mut Engine, drop_enter: bool, hold_id: u64) {
     while let Some(batch) = bridge.drain_or_finish(hold_id) {
         let _ = send_queued_keys(&batch, drop_enter);
-        let now = Instant::now();
-        for q in batch {
-            if drop_enter && q.vk == VK_RETURN.0 {
-                continue;
-            }
-            let key = PhysicalKey::from_win_scan(q.scan, q.extended, q.vk as u32);
-            if !q.is_up {
-                let _ = engine.on_key_down(key, ModifierState::default(), now);
-            } else {
-                let _ = engine.on_key_up(key, now);
-            }
-        }
+        crate::hold_queue::feed_queued_keys_to_engine(engine, &batch, drop_enter, Instant::now());
     }
 }
 
@@ -565,6 +560,7 @@ fn compute_policy_bits(engine: &Engine, focus: &FocusSnapshot, undo_armed: bool)
     match cfg.manual_hotkey.as_str() {
         "pause" => bits |= POLICY_HOLD_PAUSE,
         "ctrl_shift_space" => bits |= POLICY_HOLD_CTRL_SHIFT_SPACE,
+        "double_shift" => bits |= POLICY_HOLD_DOUBLE_SHIFT,
         _ => {}
     }
     if bits != 0 {
